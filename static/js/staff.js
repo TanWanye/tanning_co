@@ -735,7 +735,7 @@
       var em = r[0] || {}, sm = r[1] || {};
       openModal('Email & SMS settings',
         '<form data-form="email-settings"><div class="section-label">Email (SMTP)</div><div class="form-grid">' +
-        '<label class="field"><span>SMTP server</span><input type="text" name="smtp_host" value="' + esc(em.smtp_host) + '" placeholder="smtp.gmail.com"></label>' +
+        '<label class="field"><span>SMTP server</span><input type="text" name="smtp_host" value="' + esc(em.smtp_host) + '" placeholder="e.g. smtp.gmail.com"></label>' +
         '<label class="field"><span>Port</span><input type="number" name="smtp_port" value="' + esc(em.smtp_port || 587) + '"></label>' +
         '<label class="field"><span>Username</span><input type="text" name="smtp_user" value="' + esc(em.smtp_user) + '"></label>' +
         '<label class="field"><span>Password / app password</span><input type="password" name="smtp_password" autocomplete="new-password" placeholder="' + (em.password_from_env ? 'Set on Render (SMTP_PASSWORD)' : em.has_password ? 'Saved – leave blank to keep' : '') + '"></label>' +
@@ -772,6 +772,126 @@
   }
 
   // ------------------------------------------------------------------ click actions
+  // ------------------------------------------------------------------ catch up after an outage
+  var OFFLINE_STATUS = {
+    ready: ['ok', 'Ready'], check: ['warn', 'Check'], problem: ['bad', 'Problem'],
+    done: ['muted', 'Already entered'], marked: ['muted', 'Ticked on sheet']
+  };
+
+  function offlineWhen(l) {
+    if (!l.date) return esc(l.date_text || '—');
+    var p = l.date.split('-');
+    return p[2] + '/' + p[1] + '/' + p[0] + (l.time ? ' ' + l.time : '');
+  }
+
+  function offlineTable(lines) {
+    if (!lines.length) return '<div class="empty">No lines found on the Session log or Sales log.</div>';
+    var counts = {};
+    lines.forEach(function (l) { var k = l.entered ? 'entered' : l.status; counts[k] = (counts[k] || 0) + 1; });
+    var summary = (counts.entered ? '<span class="tag ok">' + counts.entered + ' entered</span> ' : '') + Object.keys(OFFLINE_STATUS).filter(function (k) { return counts[k]; }).map(function (k) {
+      return '<span class="tag ' + OFFLINE_STATUS[k][0] + '">' + counts[k] + ' ' + OFFLINE_STATUS[k][1].toLowerCase() + '</span>';
+    }).join(' ');
+    var body = lines.map(function (l, i) {
+      var st = l.entered ? ['ok', 'Entered ✓'] : (OFFLINE_STATUS[l.status] || ['muted', l.status]);
+      var canTick = !l.entered && (l.status === 'ready' || l.status === 'check' || l.status === 'marked' || (l.kind === 'sale' && l.customer_id && /what was bought/i.test(l.message)));
+      var who = l.customer_id ? esc(l.customer_name) + (l.customer_number ? ' <span class="muted small">#' + esc(l.customer_number) + '</span>' : '')
+        : '<span class="error-text">' + esc(l.customer_text || '—') + '</span>';
+      var what;
+      if (l.kind === 'session') {
+        what = (l.minutes || '?') + ' min' + (l.bed ? ' · ' + esc(l.bed) : '') + (l.pay ? ' · <span class="muted">' + esc(l.pay) + '</span>' : '');
+      } else {
+        what = '<select data-offline-product="' + i + '"' + (l.entered ? ' disabled' : '') + '><option value="">Choose…</option>' +
+          state.offlineProducts.map(function (p) { return '<option value="' + p.id + '"' + (p.id === l.product_id ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('') +
+          '</select>' + (l.product_text && !l.product_id ? '<div class="muted small">Written: ' + esc(l.product_text) + '</div>' : '') +
+          '<div class="small">' + (l.price != null ? money(l.price) : '<span class="muted">price list</span>') + (l.paid_by ? ' · ' + esc(l.paid_by) : '') + '</div>';
+      }
+      return '<tr class="' + (l.entered ? 'entered-row' : '') + '"><td><input type="checkbox" data-offline-tick="' + i + '"' +
+        (canTick ? '' : ' disabled') + (canTick && l.status === 'ready' ? ' checked' : '') + ' aria-label="Enter this line"></td>' +
+        '<td class="nowrap">' + offlineWhen(l) + '<div class="muted small">' + esc(l.sheet || 'By hand') + (l.row ? ' row ' + l.row : '') + '</div></td>' +
+        '<td>' + (l.kind === 'session' ? 'Session' : 'Sale') + '</td><td>' + who + '</td><td>' + what + '</td>' +
+        '<td><span class="tag ' + st[0] + '">' + st[1] + '</span><div class="small muted">' + esc(l.message || '') + '</div></td></tr>';
+    }).join('');
+    return '<div class="tags mb">' + summary + '</div>' +
+      '<div class="scroll"><table class="data offline-table"><thead><tr><th></th><th>When</th><th>Type</th><th>Customer</th><th>What</th><th>Check</th></tr></thead><tbody>' +
+      body + '</tbody></table></div>' +
+      '<p class="muted small mt">Ticked lines are entered with their real date and time – no bed is used. "Check" lines aren\'t ticked: tick them only if you\'re sure. ' +
+      'Lines with a problem can\'t be entered – fix the sheet and upload it again, or enter them by hand below.</p>' +
+      '<div class="form-actions"><button class="btn" type="button" data-action="offline-apply">Enter ticked lines</button></div>';
+  }
+
+  function bedOptions(salon) {
+    var rooms = (state.rooms || []).filter(function (r) { return !salon || r.name.indexOf(salon) === 0; });
+    return rooms.map(function (r) { return '<option>' + esc(shortBed(r.name)) + '</option>'; }).join('') + '<option value="">Not sure</option>';
+  }
+
+  async function openCatchUp() {
+    var products = [];
+    try { products = await api('/api/products'); } catch (e) { /* use none */ }
+    state.offlineProducts = products.filter(function (p) { return p.active !== 0; });
+    state.offlineLines = [];
+    var salon = shopForNew() || 'Wyken';
+    openModal('Catch up after an outage',
+      '<p class="muted mb">Enter what was written on the offline <b>Session log</b> and <b>Sales log</b>. Each line keeps its real date and time and doesn\'t use a bed. ' +
+      'The system remembers every line it enters, so nothing can go in twice – that replaces the "Entered in system" tick.</p>' +
+      '<form data-form="offline-check" class="mb"><div class="section-label">1. Upload the filled-in offline list (Excel)</div>' +
+      '<div class="copy-row"><input type="file" name="file" accept=".xlsx" required aria-label="Offline list file"><button class="btn" type="submit">Check the file</button></div>' +
+      '<div class="error-text" data-error></div></form>' +
+      '<div data-offline-result></div>' +
+      '<form data-form="offline-manual" class="offline-manual mt"><div class="section-label">2. Or enter a line from a paper log</div>' +
+      '<div class="pay-choice mb" role="radiogroup"><label class="check"><input type="radio" name="kind" value="session" checked><span>Bed session</span></label>' +
+      '<label class="check"><input type="radio" name="kind" value="sale"><span>Sale</span></label></div>' +
+      '<div class="form-grid">' +
+      '<label class="field"><span>Date</span><input type="date" name="date" value="' + isoDate(new Date()) + '" max="' + isoDate(new Date()) + '" required></label>' +
+      '<label class="field"><span>Time</span><input type="time" name="time" value="12:00"></label>' +
+      '<label class="field"><span>Salon</span><select name="salon"><option' + (salon === 'Wyken' ? ' selected' : '') + '>Wyken</option><option' + (salon === 'Earlsdon' ? ' selected' : '') + '>Earlsdon</option></select></label>' +
+      '<label class="field"><span>Customer</span><input type="search" data-offline-cust placeholder="Name, phone or customer no." autocomplete="off"><input type="hidden" name="customer_id"></label>' +
+      '</div><div data-offline-cust-results class="offline-cust-results"></div>' +
+      '<div class="form-grid" data-for="session">' +
+      '<label class="field"><span>Bed</span><select name="bed">' + bedOptions(salon) + '</select></label>' +
+      '<label class="field"><span>Minutes</span><input type="number" name="minutes" min="1" max="30" placeholder="e.g. 9"></label>' +
+      '<label class="field"><span>Paid with</span><select name="paid_with"><option value="">Work it out</option><option value="minutes">Minutes</option><option value="package">Package</option></select></label>' +
+      '</div>' +
+      '<div class="form-grid hidden" data-for="sale">' +
+      '<label class="field"><span>What was bought</span><select name="product_id"><option value="">Choose…</option>' +
+        state.offlineProducts.map(function (p) { return '<option value="' + p.id + '" data-price="' + p.price + '">' + esc(p.name) + ' – ' + money(p.price) + '</option>'; }).join('') + '</select></label>' +
+      '<label class="field"><span>Price paid £</span><input type="number" name="price" min="0" step="0.01" placeholder="Price list"></label>' +
+      '<label class="field"><span>Paid by</span><select name="paid_by"><option>Card</option><option>Cash</option></select></label>' +
+      '</div>' +
+      '<div class="error-text" data-error></div><div data-manual-result></div>' +
+      '<div class="form-actions"><button class="btn" type="submit">Enter this line</button></div></form>' +
+      '<p class="muted small mt">No offline list? <a href="/print/offline-log" target="_blank" rel="noopener">Print blank log sheets</a> to keep by the till. ' +
+      '<button type="button" class="link-btn small" data-action="offline-history">Show lines already entered</button></p><div data-offline-history></div>',
+      { wide: true, noFocus: true });
+  }
+
+  function offlineLineFromManual(f, force) {
+    var kind = f.querySelector('input[name=kind]:checked').value;
+    if (!f.customer_id.value) throw new Error('Search for the customer and pick them from the list');
+    var line = { kind: kind, date: f.date.value, time: f.time.value || '12:00', salon: f.salon.value,
+                 customer_id: Number(f.customer_id.value), sheet: 'By hand', force: !!force };
+    if (kind === 'session') {
+      if (!Number(f.minutes.value)) throw new Error('Enter the minutes');
+      line.bed = f.bed.value; line.minutes = Number(f.minutes.value); line.paid_with = f.paid_with.value;
+    } else {
+      if (!f.product_id.value) throw new Error('Choose what was bought');
+      line.product_id = Number(f.product_id.value); line.price = f.price.value === '' ? null : Number(f.price.value); line.paid_by = f.paid_by.value;
+    }
+    return line;
+  }
+
+  async function submitManualLine(f, force) {
+    var res = await api('/api/offline/apply', { body: { lines: [offlineLineFromManual(f, force)] } });
+    var l = res.lines[0], box = f.querySelector('[data-manual-result]');
+    if (l.entered) {
+      box.innerHTML = '<div class="alert ok-alert">Entered: ' + esc(l.customer_name) + ' – ' + esc(l.message) + '</div>';
+      toast('Line entered for ' + l.customer_name);
+      f.minutes.value = ''; f.price.value = '';
+    } else {
+      box.innerHTML = '<div class="alert warn">' + esc(l.message) +
+        ((l.status === 'check') ? ' <button type="button" class="btn btn-sm" data-action="offline-manual-force">Enter anyway</button>' : '') + '</div>';
+    }
+  }
+
   // ------------------------------------------------------------------ offline list reminder (once a day, per computer)
   function todayKey() { return isoDate(new Date()); }
   function storeGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
@@ -782,6 +902,7 @@
   }
   document.addEventListener('click', function (e) {
     if (e.target.closest('[data-offline-download]')) {
+      document.querySelectorAll('.menu-list').forEach(function (m) { m.classList.add('hidden'); });
       storeSet('ttcOfflineList', todayKey());
       setTimeout(showOfflineReminder, 300);
       toast('Offline list downloading – it\'s in your Downloads folder');
@@ -915,6 +1036,46 @@
     },
     'existing-minutes': function () { openExistingMinutes(); },
     'shortcut': function () { openShortcut(); },
+    'catch-up': function () { openCatchUp(); },
+    'offline-apply': async function (el) {
+      var lines = [];
+      document.querySelectorAll('[data-offline-tick]:checked').forEach(function (cb) {
+        var l = state.offlineLines[Number(cb.dataset.offlineTick)];
+        var copy = Object.assign({}, l);
+        copy.force = l.status !== 'ready';
+        lines.push(copy);
+      });
+      if (!lines.length) { toast('Tick the lines to enter first', true); return; }
+      if (!await confirmBox('Enter ' + lines.length + ' line' + (lines.length > 1 ? 's' : ''), 'Enter the ticked lines into customers\' accounts with their real dates? This can\'t be undone from here.', 'Enter')) return;
+      el.disabled = true;
+      try {
+        var res = await api('/api/offline/apply', { body: { lines: lines } });
+        var byKey = {};
+        res.lines.forEach(function (l) { byKey[(l.sheet || '') + ':' + l.row] = l; });
+        state.offlineLines = state.offlineLines.map(function (l) { return byKey[(l.sheet || '') + ':' + l.row] || l; });
+        document.querySelector('[data-offline-result]').innerHTML = '<div class="alert ok-alert">' + esc(res.message) + '</div>' + offlineTable(state.offlineLines);
+        toast(res.message);
+        loadRooms(true);
+      } catch (e) { fail(e); el.disabled = false; }
+    },
+    'offline-pick': function (el) {
+      var f = el.closest('form');
+      f.customer_id.value = el.dataset.id;
+      f.querySelector('[data-offline-cust]').value = el.dataset.name;
+      f.querySelector('[data-offline-cust-results]').innerHTML = '<span class="tag ok">' + esc(el.dataset.name) + '</span> <span class="muted small">' + esc(el.dataset.bal) + '</span>';
+    },
+    'offline-manual-force': async function (el) {
+      try { await submitManualLine(el.closest('form'), true); } catch (e) { fail(e); }
+    },
+    'offline-history': async function () {
+      try {
+        var rows = await api('/api/offline/entered');
+        document.querySelector('[data-offline-history]').innerHTML = rows.length ?
+          '<table class="data"><thead><tr><th>Happened</th><th>Customer</th><th>What</th><th>Entered by</th></tr></thead><tbody>' +
+          rows.map(function (r) { return '<tr><td class="nowrap">' + esc(r.happened_at) + '</td><td>' + esc(r.name || '') + '</td><td>' + esc(r.detail) + '</td><td>' + esc(r.staff || '') + ' <span class="muted small">' + fmtDateTime(r.created_at) + '</span></td></tr>'; }).join('') +
+          '</tbody></table>' : '<div class="empty">Nothing entered from an offline log yet.</div>';
+      } catch (e) { fail(e); }
+    },
     'offline-later': function () { storeSet('ttcOfflineLater', todayKey()); showOfflineReminder(); },
     'install-app': async function () {
       if (!installPrompt) return;
@@ -1109,6 +1270,19 @@
       var r = await api('/api/import/excel', { form: fd });
       f.querySelector('[data-result]').innerHTML = '<div class="alert warn">Imported <b>' + r.imported + '</b> · skipped <b>' + r.skipped + '</b> of ' + r.total_rows + ' rows</div>';
     },
+    'offline-check': async function (f) {
+      var fd = new FormData();
+      fd.append('file', f.file.files[0]);
+      var box = document.querySelector('[data-offline-result]');
+      box.innerHTML = '<div class="empty">Checking…</div>';
+      try {
+        var res = await api('/api/offline/check', { form: fd });
+        state.offlineLines = res.lines;
+        if (res.products && res.products.length) state.offlineProducts = res.products;
+        box.innerHTML = offlineTable(res.lines);
+      } catch (e) { box.innerHTML = ''; throw e; }
+    },
+    'offline-manual': async function (f) { await submitManualLine(f, false); },
     'email-settings': async function (f) {
       await api('/api/email/settings', { body: { smtp_host: f.smtp_host.value, smtp_port: Number(f.smtp_port.value) || 587, smtp_user: f.smtp_user.value, smtp_password: f.smtp_password.value, from_email: f.from_email.value, from_name: f.from_name.value } });
       toast('Email settings saved'); f.smtp_password.value = '';
@@ -1170,6 +1344,24 @@
       var len = e.target.value.length;
       e.target.closest('form').querySelector('[data-sms-counter]').textContent = len + ' characters · ' + Math.max(1, Math.ceil(len / 153)) + ' text' + (len > 160 ? 's' : '') + ' each';
     }
+    if (e.target.matches('[data-offline-cust]')) {
+      var oq = e.target.value.trim(), of = e.target.closest('form');
+      of.customer_id.value = '';
+      var obox = of.querySelector('[data-offline-cust-results]');
+      clearTimeout(state.offlineTimer);
+      if (oq.length < 2) { obox.innerHTML = ''; return; }
+      state.offlineTimer = setTimeout(async function () {
+        try {
+          var list = await api('/api/customers?q=' + encodeURIComponent(oq));
+          obox.innerHTML = list.length ? list.slice(0, 6).map(function (c) {
+            return '<button type="button" class="btn btn-sm btn-ghost" data-action="offline-pick" data-id="' + c.id + '" data-name="' + esc(c.name) +
+              '" data-bal="' + esc((c.remaining_minutes || 0) + ' min' + (c.package_type ? ' · ' + c.package_type + ' package' : '')) + '">' + esc(c.name) +
+              ' <span class="muted small">' + esc(c.phone || '') + '</span></button>';
+          }).join(' ') : '<span class="muted small">No customer found</span>';
+        } catch (err) { obox.innerHTML = ''; }
+      }, 250);
+      return;
+    }
     if (e.target.matches('[data-bed-search]')) {
       var q = e.target.value.trim();
       var box = e.target.closest('.modal').querySelector('[data-bed-results]');
@@ -1187,6 +1379,25 @@
   });
 
   document.addEventListener('change', function (e) {
+    if (e.target.matches('[data-offline-product]')) {
+      var i = Number(e.target.dataset.offlineProduct), l = state.offlineLines[i];
+      l.product_id = e.target.value ? Number(e.target.value) : null;
+      var cb = document.querySelector('[data-offline-tick="' + i + '"]');
+      if (cb && l.customer_id && l.date && !l.entered) { cb.disabled = !l.product_id; cb.checked = !!l.product_id; }
+    }
+    var mf = e.target.closest('form[data-form=offline-manual]');
+    if (mf) {
+      if (e.target.name === 'kind') {
+        var sale = e.target.value === 'sale';
+        mf.querySelector('[data-for=session]').classList.toggle('hidden', sale);
+        mf.querySelector('[data-for=sale]').classList.toggle('hidden', !sale);
+      }
+      if (e.target.name === 'salon') mf.bed.innerHTML = bedOptions(e.target.value);
+      if (e.target.name === 'product_id') {
+        var opt = e.target.selectedOptions[0];
+        mf.price.placeholder = opt && opt.dataset.price ? 'Price list: £' + Number(opt.dataset.price).toFixed(2) : 'Price list';
+      }
+    }
     if (e.target.name === 'bought_on') updateExpiryPreview(e.target.closest('form'));
     if (e.target.matches('[data-report-date]')) loadReport(e.target.value);
   });

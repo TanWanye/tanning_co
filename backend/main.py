@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 from contextlib import contextmanager
 from datetime import datetime, timedelta, date, timezone
+import hashlib
 import html
 import io
 import os
@@ -231,6 +232,14 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )''')
         c.execute("CREATE INDEX IF NOT EXISTS idx_package_uses ON package_uses (customer_id, used_on)")
+        # Lines entered from an offline log (so the same line can never be entered twice)
+        c.execute('''CREATE TABLE IF NOT EXISTS offline_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT UNIQUE NOT NULL,
+            kind TEXT, customer_id INTEGER, happened_at TEXT, detail TEXT, staff TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''')
+        add_column(c, "sessions", "paid_with", "TEXT")
         # Beds are no longer marked for cleaning
         c.execute("""UPDATE rooms SET status = 'available', customer_name = NULL, customer_id = NULL,
                      remaining_minutes = 0, started_at = NULL, prepaid = 0 WHERE status = 'cleaning'""")
@@ -1931,6 +1940,473 @@ def offline_list(request: Request):
                     headers={"Content-Disposition": f'attachment; filename="Tanning Co offline list {stamp}.xlsx"'})
 
 
+# ---------------------------------------------------------------------------
+# Catch up after an outage: enter the offline Session log / Sales log with their real dates
+# ---------------------------------------------------------------------------
+OFFLINE_MAX_DAYS = 60
+OFFLINE_MAX_ROWS = 500
+YES_WORDS = {"yes", "y", "x", "done", "true", "1", "✓", "✔", "entered"}
+
+
+class OfflineLine(BaseModel):
+    kind: str                       # "session" or "sale"
+    date: str                       # YYYY-MM-DD (UK)
+    time: Optional[str] = ""        # HH:MM (UK)
+    salon: Optional[str] = ""
+    customer_id: Optional[int] = None
+    customer_text: Optional[str] = ""
+    bed: Optional[str] = ""
+    minutes: Optional[int] = None
+    paid_with: Optional[str] = ""   # minutes / package / "" (= work it out)
+    product_id: Optional[int] = None
+    product_text: Optional[str] = ""
+    price: Optional[float] = None
+    paid_by: Optional[str] = ""
+    sheet: Optional[str] = ""
+    row: Optional[int] = None
+    marked: bool = False
+    force: bool = False
+
+
+class OfflineApply(BaseModel):
+    lines: List[OfflineLine]
+
+
+OFFLINE_FIELDS = set(getattr(OfflineLine, "model_fields", None) or OfflineLine.__fields__)
+
+
+def _cell_text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
+def parse_log_date(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    t = _cell_text(v)
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        y, mo, d = map(int, m.groups())
+    else:
+        m = re.fullmatch(r"(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?", t)
+        if not m:
+            return None
+        d, mo = int(m.group(1)), int(m.group(2))
+        y = int(m.group(3)) if m.group(3) else today().year
+        if y < 100:
+            y += 2000
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def parse_log_time(v):
+    """Returns 'HH:MM' or None."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, datetime):
+        return v.strftime("%H:%M")
+    if hasattr(v, "hour") and hasattr(v, "minute"):
+        return f"{v.hour:02d}:{v.minute:02d}"
+    if isinstance(v, (int, float)) and 0 <= v < 1:          # Excel time as a fraction of a day
+        mins = round(v * 24 * 60)
+        return f"{mins // 60:02d}:{mins % 60:02d}"
+    t = _cell_text(v).lower().replace(" ", "")
+    m = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?(am|pm)?", t)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap == "pm" and h < 12:
+        h += 12
+    if ap == "am" and h == 12:
+        h = 0
+    if h > 23 or mi > 59:
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+
+def uk_to_utc_str(d: date, hhmm: str) -> str:
+    h, m = map(int, hhmm.split(":"))
+    local = datetime(d.year, d.month, d.day, h, m, tzinfo=_UK) if _UK else datetime(d.year, d.month, d.day, h, m, tzinfo=timezone.utc)
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def match_product(c, text: str):
+    """Work out which price-list item was written on the Sales log."""
+    t = (text or "").lower()
+    n = _norm(text)
+    if not n:
+        return None
+    products = c.execute("SELECT id, code, name, price, minutes FROM products").fetchall()
+    for p in products:
+        if n in (_norm(p["name"]), _norm(p["code"]), _norm(re.sub(r"^special offer:\s*", "", p["name"], flags=re.I))):
+            return p
+    by_code = {p["code"]: p for p in products}
+    if "unlimited" in t or "unltd" in t:
+        if "month" in t:
+            return by_code.get("UNL_MONTH")
+        if "week" in t:
+            return by_code.get("UNL_WEEK")
+        return None
+    if "cream" in t and "120" in t:
+        return by_code.get("OFFER_120_CREAM")
+    nums = re.findall(r"\d+", t)
+    if not nums:
+        return None
+    num = int(nums[0])
+    if "offer" in t:
+        return by_code.get(f"OFFER_{num}_45" if num == 120 else f"OFFER_{num}_25" if num == 60 else "")
+    if "pack" in t or "course" in t:
+        return by_code.get(f"PACK_{num}")
+    return by_code.get(f"MIN_{num}") or by_code.get(f"PACK_{num}")
+
+
+def find_log_customer(c, number_text: str, name_text: str):
+    """Customer from the log's 'Customer no.' (preferred) or exact name. Returns (row, problem)."""
+    num = _cell_text(number_text).lstrip("#")
+    name = (name_text or "").strip()
+    if num:
+        row = None
+        if num.isdigit():
+            row = c.execute("SELECT id, name, customer_number FROM customers WHERE CAST(customer_number AS TEXT) = ?", (num,)).fetchone()
+            if not row:
+                row = c.execute("SELECT id, name, customer_number FROM customers WHERE id = ? AND (customer_number IS NULL OR customer_number = '')",
+                                (int(num),)).fetchone()
+        if not row:
+            return None, f"No customer with number {num}"
+        if name and _norm(name.split()[0]) not in _norm(row["name"]):
+            return None, f"Customer no. {num} is {row['name']}, not {name} - check the number"
+        return row, None
+    if not name:
+        return None, "No customer written"
+    rows = c.execute("SELECT id, name, customer_number FROM customers WHERE lower(trim(name)) = lower(?)", (name,)).fetchall()
+    if len(rows) == 1:
+        return rows[0], None
+    if len(rows) > 1:
+        return None, f"{len(rows)} customers are called {name} - add the customer no."
+    return None, f"Couldn't find {name} - add the customer no. or enter this line by hand"
+
+
+def offline_fingerprint(line: OfflineLine) -> str:
+    parts = [line.kind, line.date, line.time or "", str(line.customer_id or ""), str(line.minutes or ""),
+             (line.paid_with or "").lower(), str(line.product_id or ""), f"{line.price or 0:.2f}" if line.kind == "sale" else "",
+             _norm(line.bed or "")]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
+def read_offline_workbook(data: bytes, c):
+    """Turn the filled-in offline list into lines. Customer and product are matched here."""
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    except Exception:
+        raise HTTPException(400, "That file couldn't be opened - upload the offline list Excel file (.xlsx)")
+    lines = []
+    found = False
+    for sheet, kind in (("Session log", "session"), ("Sales log", "sale")):
+        if sheet not in wb.sheetnames:
+            continue
+        found = True
+        rows = list(wb[sheet].iter_rows(values_only=True))
+        head_i = next((i for i, r in enumerate(rows[:10]) if r and any(_cell_text(v).lower() == "date" for v in r)), None)
+        if head_i is None:
+            continue
+        heads = [_cell_text(v).lower() for v in rows[head_i]]
+
+        def col(*names):
+            for i, h in enumerate(heads):
+                if any(h.startswith(n) for n in names):
+                    return i
+            return None
+        ci = {k: col(*v) for k, v in {
+            "date": ("date",), "time": ("time",), "salon": ("salon",), "name": ("customer name",),
+            "number": ("customer no",), "bed": ("bed",), "minutes": ("minutes",), "paid_with": ("paid with",),
+            "what": ("what was bought",), "price": ("price",), "paid_by": ("paid by",), "entered": ("entered",)}.items()}
+        get = lambda r, k: r[ci[k]] if ci[k] is not None and ci[k] < len(r) else None
+        for n, r in enumerate(rows[head_i + 1:], start=head_i + 2):
+            if not r or all(v in (None, "") for v in r):
+                continue
+            if not any(_cell_text(get(r, k)) for k in ("name", "number", "minutes", "what")):
+                continue
+            if len(lines) >= OFFLINE_MAX_ROWS:
+                break
+            d = parse_log_date(get(r, "date"))
+            tm = parse_log_time(get(r, "time"))
+            line = {"kind": kind, "sheet": sheet, "row": n, "date": d.isoformat() if d else "",
+                    "date_text": _cell_text(get(r, "date")), "time": tm or "", "time_text": _cell_text(get(r, "time")),
+                    "salon": _cell_text(get(r, "salon")).title(), "customer_text": " ".join(
+                        x for x in (_cell_text(get(r, "name")), ("#" + _cell_text(get(r, "number"))) if _cell_text(get(r, "number")) else "") if x),
+                    "bed": _cell_text(get(r, "bed")), "paid_with": "", "paid_by": _cell_text(get(r, "paid_by")),
+                    "marked": _cell_text(get(r, "entered")).lower() in YES_WORDS, "customer_id": None, "problem": ""}
+            cust, prob = find_log_customer(c, _cell_text(get(r, "number")), _cell_text(get(r, "name")))
+            if cust:
+                line["customer_id"] = cust["id"]
+            else:
+                line["problem"] = prob
+            if kind == "session":
+                mt = _cell_text(get(r, "minutes"))
+                line["minutes"] = int(mt) if mt.isdigit() else None
+                pw = _cell_text(get(r, "paid_with")).lower()
+                line["paid_with"] = "package" if pw.startswith(("pack", "unl")) else "minutes" if pw.startswith("min") else ""
+            else:
+                line["product_text"] = _cell_text(get(r, "what"))
+                p = match_product(c, line["product_text"])
+                line["product_id"] = p["id"] if p else None
+                pr = _cell_text(get(r, "price")).replace("£", "").replace(",", "")
+                try:
+                    line["price"] = round(float(pr), 2) if pr else None
+                except ValueError:
+                    line["price"] = None
+                    line["problem"] = line["problem"] or f"Price '{pr}' isn't a number"
+            if not d:
+                line["problem"] = line["problem"] or ("No date written" if not line["date_text"] else f"Date '{line['date_text']}' not understood - use dd/mm/yyyy")
+            elif line["time_text"] and not tm:
+                line["problem"] = line["problem"] or f"Time '{line['time_text']}' not understood - use e.g. 14:30"
+            lines.append(line)
+    if not found:
+        raise HTTPException(400, "This file has no Session log or Sales log tab - upload the offline list you filled in")
+    return lines
+
+
+def check_offline_lines(c, lines: List[OfflineLine], applying=False):
+    """Check every line in time order against the customer's balance, package and what's already entered.
+    Status: ready / check (allowed if ticked) / problem / done / marked. Returns list of (status, message, info)."""
+    t = today()
+    order = sorted(range(len(lines)), key=lambda i: (lines[i].date or "9999", lines[i].time or "12:00", lines[i].kind != "sale", i))
+    state = {}
+    seen = {}
+    results = [None] * len(lines)
+
+    def cust_state(cid):
+        if cid not in state:
+            row = c.execute("SELECT name, package_expires, COALESCE(owed_minutes, 0) AS owed FROM customers WHERE id = ?", (cid,)).fetchone()
+            state[cid] = {"name": row["name"], "lots": lot_minutes(c, cid), "owed": row["owed"],
+                          "pkg_exp": row["package_expires"] or "", "pkg_used": {}} if row else None
+        return state[cid]
+
+    for i in order:
+        ln = lines[i]
+        info = {}
+        st = None
+        msg = ""
+        try:
+            d = date.fromisoformat(ln.date) if ln.date else None
+        except ValueError:
+            d = None
+        if ln.kind not in ("session", "sale"):
+            st, msg = "problem", "Unknown line type"
+        elif not d:
+            st, msg = "problem", "No valid date"
+        elif d > t:
+            st, msg = "problem", "The date is in the future"
+        elif (t - d).days > OFFLINE_MAX_DAYS:
+            st, msg = "problem", f"More than {OFFLINE_MAX_DAYS} days ago - ask a manager to add it by hand"
+        elif ln.time and not re.fullmatch(r"\d{2}:\d{2}", ln.time):
+            st, msg = "problem", "Time not understood"
+        elif not ln.customer_id or not cust_state(ln.customer_id):
+            st, msg = "problem", "Customer not found"
+        cs = cust_state(ln.customer_id) if st is None else None
+        if st is None and ln.kind == "session":
+            if not ln.minutes or ln.minutes < 1 or ln.minutes > 30:
+                st, msg = "problem", "Minutes must be 1-30"
+        if st is None and ln.kind == "sale":
+            p = c.execute("SELECT id, code, name, price, minutes FROM products WHERE id = ?", (ln.product_id or 0,)).fetchone()
+            if not p:
+                st, msg = "problem", "Choose what was bought"
+            elif ln.price is not None and (ln.price < 0 or ln.price > 2000):
+                st, msg = "problem", "Price looks wrong"
+            else:
+                info["product"] = p
+        fp = offline_fingerprint(ln)
+        info["fingerprint"] = fp
+        if st is None and c.execute("SELECT 1 FROM offline_entries WHERE fingerprint = ?", (fp,)).fetchone():
+            st, msg = "done", "Already entered"
+        if st is None and fp in seen:
+            st, msg = "check", f"Looks the same as {lines[seen[fp]].sheet} row {lines[seen[fp]].row} - tick only if it really happened twice"
+        if st is None and ln.marked and not ln.force:
+            st, msg = "marked", "Ticked 'Entered in system' on the sheet - skipped"
+        if st is None and ln.kind == "sale":
+            p = info["product"]
+            if p["code"] in ("UNL_WEEK", "UNL_MONTH"):
+                start = d if not cs["pkg_exp"] or cs["pkg_exp"] <= d.isoformat() else date.fromisoformat(cs["pkg_exp"])
+                new_exp = start + timedelta(days=7) if p["code"] == "UNL_WEEK" else add_months(start, 1)
+                info["pkg"] = (("weekly" if p["code"] == "UNL_WEEK" else "monthly"), new_exp)
+                st, msg = "ready", f"Package ends {new_exp.strftime('%d/%m/%Y')}"
+                cs["pkg_exp_new"] = new_exp.isoformat()
+            else:
+                back = min(cs["owed"], p["minutes"] or 0)
+                st, msg = "ready", f"+{p['minutes']} min" + (f" ({back} pays back what they owed)" if back else "")
+        if st is None and ln.kind == "session":
+            pkg_active = bool(cs["pkg_exp"]) and d.isoformat() < cs["pkg_exp"]
+            used = cs["pkg_used"].get(ln.date)
+            if used is None:
+                used = c.execute("SELECT COALESCE(SUM(minutes), 0) FROM package_uses WHERE customer_id = ? AND used_on = ?",
+                                 (ln.customer_id, ln.date)).fetchone()[0]
+            pay = (ln.paid_with or "").lower()
+            if not pay:
+                pay = "package" if pkg_active and used + ln.minutes <= PACKAGE_DAILY_MINUTES else "minutes"
+            info["pay"] = pay
+            if pay == "package":
+                if not pkg_active:
+                    st, msg = "check", "No unlimited package running on that date - tick to record it anyway"
+                elif used + ln.minutes > PACKAGE_DAILY_MINUTES:
+                    st, msg = "check", f"That's {used + ln.minutes} package min that day (limit {PACKAGE_DAILY_MINUTES}) - tick to record it anyway"
+                else:
+                    st, msg = "ready", f"Package: {PACKAGE_DAILY_MINUTES - used - ln.minutes} min left that day"
+            else:
+                bal_after = cs["lots"] - cs["owed"] - ln.minutes
+                limit = -MAX_OWED_MINUTES if not pkg_active else 0
+                if bal_after < limit:
+                    st, msg = "check", (f"Takes them to {bal_after} min, past the limit ({limit}) - tick to record it anyway")
+                else:
+                    st, msg = "ready", f"Balance after: {bal_after} min"
+        will_apply = st == "ready" or (applying and ln.force and st in ("check", "marked"))
+        if will_apply:
+            seen[fp] = i
+            if ln.kind == "sale":
+                if "pkg" in info:
+                    cs["pkg_exp"] = info["pkg"][1].isoformat()
+                else:
+                    mins = info["product"]["minutes"] or 0
+                    back = min(cs["owed"], mins)
+                    cs["owed"] -= back
+                    cs["lots"] += mins - back
+            else:
+                if info["pay"] == "package":
+                    cs["pkg_used"][ln.date] = (cs["pkg_used"].get(ln.date) if ln.date in cs["pkg_used"] else
+                                               c.execute("SELECT COALESCE(SUM(minutes), 0) FROM package_uses WHERE customer_id = ? AND used_on = ?",
+                                                         (ln.customer_id, ln.date)).fetchone()[0]) + ln.minutes
+                else:
+                    take = min(cs["lots"], ln.minutes)
+                    cs["lots"] -= take
+                    cs["owed"] += ln.minutes - take
+        results[i] = (st, msg, info, will_apply)
+    return results
+
+
+def apply_offline_line(c, ln: OfflineLine, info, who: str):
+    d = date.fromisoformat(ln.date)
+    when = uk_to_utc_str(d, ln.time or "12:00")
+    cust = c.execute("SELECT name, shop FROM customers WHERE id = ?", (ln.customer_id,)).fetchone()
+    salon = ln.salon if ln.salon in SHOPS else (cust["shop"] if cust["shop"] in SHOPS else "Unknown")
+    if ln.kind == "session":
+        room = f"{salon} {ln.bed or 'bed'} (offline log)".strip() if salon != "Unknown" else f"{ln.bed or 'Bed'} (offline log)"
+        if info["pay"] == "package":
+            c.execute("INSERT INTO package_uses (customer_id, used_on, minutes, room_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                      (ln.customer_id, ln.date, ln.minutes, room, when))
+        else:
+            take_minutes(c, ln.customer_id, ln.minutes, allow_minus=True)
+        c.execute("""INSERT INTO sessions (customer_name, customer_id, room_name, shop, minutes, paid_with, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)""", (cust["name"], ln.customer_id, room, salon, ln.minutes, info["pay"], when))
+        c.execute("UPDATE customers SET visits = visits + 1 WHERE id = ?", (ln.customer_id,))
+        detail = f"{ln.minutes} min session on {room}, {info['pay']}"
+    else:
+        p = info["product"]
+        total = ln.price if ln.price is not None else p["price"]
+        method = ((ln.paid_by or "Till").strip()[:20] + " (offline log)")
+        c.execute("""INSERT INTO orders (customer_id, total, discount, payment_method, items, shop, staff, created_at)
+                     VALUES (?, ?, 0, ?, ?, ?, ?, ?)""", (ln.customer_id, total, method, f"1x {p['name']}", salon, who, when))
+        oid = c.lastrowid
+        c.execute("""UPDATE customers SET orders = orders + 1, visits = visits + 1,
+                            avg_spend = (avg_spend * orders + ?) / (orders + 1) WHERE id = ?""", (total, ln.customer_id))
+        if "pkg" in info:
+            kind, exp = info["pkg"]
+            c.execute("UPDATE customers SET package_type = ?, package_expires = ? WHERE id = ?", (kind, exp.isoformat(), ln.customer_id))
+        else:
+            exp = add_months(d, MINUTES_VALID_MONTHS)
+            add_minutes(c, ln.customer_id, p["minutes"] or 0, d, exp, p["name"], oid)
+        c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (exp.isoformat(), oid))
+        detail = f"{p['name']} £{total:.2f} ({method})"
+    c.execute("INSERT INTO offline_entries (fingerprint, kind, customer_id, happened_at, detail, staff) VALUES (?, ?, ?, ?, ?, ?)",
+              (info["fingerprint"], ln.kind, ln.customer_id, f"{ln.date} {ln.time or ''}".strip(), detail, who))
+    return f"{cust['name']}: {detail}"
+
+
+def offline_result_json(lines, results, c):
+    out = []
+    for ln, (st, msg, info, _) in zip(lines, results):
+        cust = c.execute("SELECT name, customer_number FROM customers WHERE id = ?", (ln.customer_id or 0,)).fetchone()
+        d = ln.model_dump() if hasattr(ln, 'model_dump') else ln.dict()
+        d.update({"status": st, "message": msg,
+                  "customer_name": cust["name"] if cust else "", "customer_number": (cust["customer_number"] if cust else None),
+                  "product_name": info["product"]["name"] if "product" in info else "",
+                  "pay": info.get("pay", "")})
+        out.append(d)
+    return out
+
+
+@app.post("/api/offline/check")
+async def offline_check(request: Request, file: UploadFile = File(...)):
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(400, "That file is too big for an offline list")
+    with db() as conn:
+        c = conn.cursor()
+        raw = read_offline_workbook(data, c)
+        lines = [OfflineLine(**{k: v for k, v in r.items() if k in OFFLINE_FIELDS}) for r in raw]
+        results = check_offline_lines(c, lines)
+        out = offline_result_json(lines, results, c)
+        for o, r in zip(out, raw):
+            o["date_text"], o["time_text"] = r["date_text"], r["time_text"]
+            if r["problem"]:
+                o["status"], o["message"] = "problem", r["problem"]
+        products = [dict(p) for p in c.execute("SELECT id, name, price FROM products ORDER BY sort").fetchall()]
+    return {"lines": out, "products": products}
+
+
+@app.post("/api/offline/apply")
+def offline_apply(data: OfflineApply, request: Request):
+    if not data.lines or len(data.lines) > OFFLINE_MAX_ROWS:
+        raise HTTPException(400, "Nothing to enter")
+    who = staff_name(request)
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("BEGIN IMMEDIATE")
+        for ln in data.lines:
+            ln.time = parse_log_time(ln.time) or "" if ln.time else ""
+        results = check_offline_lines(c, data.lines, applying=True)
+        order = sorted(range(len(data.lines)), key=lambda i: (data.lines[i].date or "9999", data.lines[i].time or "12:00",
+                                                              data.lines[i].kind != "sale", i))
+        entered = []
+        for i in order:
+            st, msg, info, will_apply = results[i]
+            if will_apply:
+                entered.append(apply_offline_line(c, data.lines[i], info, who))
+        out = offline_result_json(data.lines, results, c)
+        for o, (st, msg, info, will_apply) in zip(out, results):
+            o["entered"] = will_apply
+    if entered:
+        audit(request, "offline_log_entered", f"{len(entered)} line(s): " + "; ".join(entered)[:450])
+    return {"entered": len(entered), "lines": out,
+            "message": f"{len(entered)} line{'s' if len(entered) != 1 else ''} entered" if entered else "Nothing was entered"}
+
+
+@app.get("/api/offline/entered")
+def offline_entered():
+    with db() as conn:
+        rows = conn.execute("""SELECT e.happened_at, e.kind, e.detail, e.staff, e.created_at, c.name
+                               FROM offline_entries e LEFT JOIN customers c ON c.id = e.customer_id
+                               ORDER BY e.id DESC LIMIT 100""").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/print/offline-log")
+def print_offline_log():
+    return FileResponse(os.path.join(FRONTEND_DIR, "print-log.html"))
+
+
 def backup_email_due():
     last = get_setting("backup_last_emailed", "")
     try:
@@ -1974,6 +2450,8 @@ def get_email_settings():
 
 @app.post("/api/email/settings")
 def save_email_settings(settings: EmailSettings, request: Request):
+    if not settings.smtp_host.strip() and (settings.smtp_user.strip() or settings.from_email.strip()):
+        raise HTTPException(400, "Enter the SMTP server - for Gmail type smtp.gmail.com")
     with db() as conn:
         old = conn.execute("SELECT smtp_password FROM email_settings WHERE id = 1").fetchone()
         password = settings.smtp_password or (old["smtp_password"] if old else "")

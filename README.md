@@ -75,6 +75,23 @@ recommended for that skin type.
 * The list holds customer details, so keep it on the salon computer and delete old copies. Every download is
   recorded in the Activity log.
 
+### Printable log sheets and catching up afterwards
+
+* **More → Printable log sheets** opens blank Session log and Sales log sheets (A4 landscape) with the same
+  columns as the Excel file. Print a few copies for each salon in advance.
+* **More → Catch up after an outage** (any staff login):
+  1. **Upload the filled-in offline list.** Every line on the Session log and Sales log is checked in time order:
+     customer (by customer no., or exact name), date and time, minutes, the -30 limit, the 15-min-a-day package
+     limit, and the product (written names like "60 min pack" are recognised; otherwise pick from the list).
+     Lines show as Ready, Check (past a limit, or looks like a duplicate - tick only if sure), Problem (can't be
+     entered), Ticked on sheet, or Already entered. Press **Enter ticked lines**.
+  2. **Or enter a line by hand** from a paper log.
+* Lines are entered with their **real date and time**, don't use a bed, and are marked "offline log" in the
+  customer's history. Minutes bought offline expire 12 months from the day they were bought.
+* The system remembers every line it has entered, so uploading the same sheet again can't enter anything twice.
+  "Show lines already entered" lists them, and each batch is in the Activity log.
+* Lines older than 60 days can't be entered this way.
+
 ## Desktop shortcut and sharing the link
 
 **More → Desktop shortcut & link** (everyone signed in):

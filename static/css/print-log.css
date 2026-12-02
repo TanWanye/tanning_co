@@ -1,0 +1,29 @@
+@page { size: A4 landscape; margin: 10mm; }
+* { box-sizing: border-box; }
+body { font-family: Arial, Helvetica, sans-serif; color: #111; margin: 0; background: #f3efeb; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 20px; background: #1c1612; color: #f6efe9; font-size: 14px; }
+.toolbar a { color: #f4a261; margin-left: 12px; }
+.toolbar button { background: #f4a261; color: #1c1612; border: 0; border-radius: 8px; padding: 8px 18px; font-weight: bold; font-size: 14px; cursor: pointer; }
+.sheet { background: #fff; width: 277mm; min-height: 190mm; margin: 16px auto; padding: 8mm; box-shadow: 0 2px 10px rgba(0,0,0,.15); }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h1 span { font-size: 13px; font-weight: normal; color: #666; margin-left: 10px; }
+.fill { font-size: 14px; margin: 6px 0; }
+.note { font-size: 11px; color: #333; margin: 4px 0 8px; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+th { background: #2b211a; color: #fff; font-size: 11px; padding: 5px 4px; text-align: left; border: 1px solid #2b211a; vertical-align: bottom; }
+th small { font-weight: normal; opacity: .8; }
+td { border: 1px solid #999; height: 9.2mm; }
+.sessions th:nth-child(1) { width: 9%; } .sessions th:nth-child(2) { width: 6%; } .sessions th:nth-child(3) { width: 8%; }
+.sessions th:nth-child(4) { width: 20%; } .sessions th:nth-child(5) { width: 9%; } .sessions th:nth-child(6) { width: 11%; }
+.sessions th:nth-child(7) { width: 7%; } .sessions th:nth-child(8) { width: 11%; } .sessions th:nth-child(9) { width: 8%; } .sessions th:nth-child(10) { width: 11%; }
+.sales th:nth-child(1) { width: 9%; } .sales th:nth-child(2) { width: 6%; } .sales th:nth-child(3) { width: 8%; }
+.sales th:nth-child(4) { width: 19%; } .sales th:nth-child(5) { width: 9%; } .sales th:nth-child(6) { width: 17%; }
+.sales th:nth-child(7) { width: 7%; } .sales th:nth-child(8) { width: 9%; } .sales th:nth-child(9) { width: 7%; } .sales th:nth-child(10) { width: 9%; }
+.foot { font-size: 11px; color: #555; margin-top: 6px; }
+@media print {
+  body { background: #fff; }
+  .no-print { display: none; }
+  .sheet { box-shadow: none; margin: 0; width: auto; min-height: 0; padding: 0; page-break-after: always; }
+  .sheet:last-of-type { page-break-after: auto; }
+  th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

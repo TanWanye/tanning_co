@@ -57,7 +57,7 @@ a { color: var(--brand); }
 label.field { display: block; margin-bottom: 12px; }
 label.field > span { display: block; font-size: .82rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
 input[type=text], input[type=search], input[type=tel], input[type=email], input[type=password],
-input[type=number], input[type=date], select, textarea {
+input[type=number], input[type=date], input[type=time], select, textarea {
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--bg); color: var(--text);
 }
@@ -324,3 +324,12 @@ table.data th { color: var(--muted); font-weight: 600; font-size: .78rem; text-t
 /* ---------- Offline list reminder ---------- */
 .offline-reminder { border-color: var(--brand); }
 .offline-reminder .form-actions.start { justify-content: flex-start; }
+
+/* ---------- Catch up after an outage ---------- */
+.offline-table td { vertical-align: top; }
+.offline-table select { background: var(--surface-3); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px; max-width: 220px; }
+.offline-table .entered-row { opacity: .7; }
+.offline-cust-results { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+.offline-manual { border-top: 1px solid var(--border); padding-top: 12px; }
+.tag.muted { color: var(--muted); }
+.alert.ok-alert { background: rgba(52, 211, 153, .1); border: 1px solid rgba(52, 211, 153, .4); color: var(--free); }
