@@ -64,6 +64,29 @@ New online sign-ups appear in **New sign-ups to check** on the bed board. Check 
 **Mark ID checked**. Customers who choose **skin type 1** are flagged in red, because sunbeds aren't
 recommended for that skin type.
 
+## If the internet goes down: the offline list
+
+* **More → Offline list (Excel)**, or the **Offline list** box on the bed board, downloads every customer's
+  balance (including what they can use now, with the -30 minus allowance), package and 15-min allowance left today,
+  next expiry, ID checked and notes. There's also a **Session log** and **Sales log** to fill in.
+* The box on the bed board appears once a day on each computer until someone downloads the list (or presses
+  "Not today"). Download it each morning at both salons.
+* When the system is back, staff enter each logged session and sale, then tick "Entered in system".
+* The list holds customer details, so keep it on the salon computer and delete old copies. Every download is
+  recorded in the Activity log.
+
+## Desktop shortcut and sharing the link
+
+**More → Desktop shortcut & link** (everyone signed in):
+* **Install on this computer** (Chrome / Edge) adds a Tanning Co. icon to the desktop and start menu that opens
+  the system in its own window. Where the button isn't offered, the window shows the browser's own steps
+  (iPhone/iPad: Share → Add to Home Screen).
+* **Copy link / Share / Email link** sends the sign-in address to the team.
+* **Windows / Mac shortcut file** downloads a file to save on a desktop or send to someone.
+* The link only opens the sign-in page and holds no login details. Everyone signs in with their own
+  account: managers get manager options, staff get staff options.
+* Optional: set `PUBLIC_URL` (e.g. a custom domain) in Render to choose the address used in links.
+
 ## Courses, special offers and the waiting list
 
 * **Add courses to account** (customer profile) lists special offers first, then single sessions,
@@ -85,6 +108,18 @@ recommended for that skin type.
   **Start {name}** – one press starts the timer and takes the minutes. Starting removes them from the list.
 * **No cleaning step**: when a session is finished the bed is free straight away.
 
+## Going into minus (up to 30 minutes)
+
+* A customer paying with minutes can go into minus down to **-30**, including a new customer with no minutes.
+  The start window warns staff, and the profile shows the minus in red ("Owes 12 min").
+* Their next purchase (or existing minutes added) pays the minus back first, and the rest is their balance:
+  e.g. at -12, buying a 30 MIN Pack leaves 18. Staff see this in the confirmation message, and the minutes table
+  shows "18 of 30 (12 paid back what was owed)".
+* Customers with an unlimited package running can't go into minus: they have 15 min a day plus any minutes
+  they've bought.
+* The limit is `MAX_OWED_MINUTES` near the top of `backend/main.py`. The backup's Customers sheet has an
+  `owed_minutes` column.
+
 ## Minutes expire after 12 months
 
 * Every purchase is stored as its own lot of minutes with an expiry date: **12 months** after it was bought.
@@ -99,6 +134,8 @@ recommended for that skin type.
 * **Existing minutes:** in *Add courses to account* → *Add existing minutes*, staff can add any number of
   minutes a customer already has (for example from a paper card), with the date they were bought.
   No charge is taken, the 12-month expiry runs from that date, and it's recorded in the Activity log.
+  Staff can carry over existing minutes **once per customer** – the button then disappears for them.
+  Managers can add existing minutes as often as needed.
 
 ## In-store ID check
 
@@ -106,16 +143,17 @@ recommended for that skin type.
   birth from the ID is required when it's ticked, and under-18s can't be saved.
 * Customers without a check show an **ID check in store** button on their profile.
 
-## Weekly backups (Excel)
+## Daily backups (Excel)
 
-* Every 7 days the app saves **all data** to an Excel file: customers, minutes (with expiry), sales,
+* Every day the app saves **all data** to an Excel file: customers, minutes (with expiry), sales,
   sessions, waiting list, products, staff (no passwords) and the activity log. Passwords, PINs and
   email/SMS secrets are never included.
-* Managers: **More → Backups (Excel)** to download any backup or make one now. The newest 12 are kept.
-* Files are saved in a `backups` folder next to the database (`/var/data/backups` on a Render disk), so
+* Managers: **More → Backups (Excel)** to download any backup or make one now. The newest 45 are kept (about 6 weeks).
+* Files are saved in a `backups` folder next to the database (`/data/backups` on your Render disk), so
   they're lost if the disk is lost. **Download one regularly and keep it somewhere else.**
-* Settings (optional): `BACKUP_DIR`, `BACKUP_KEEP` (default 12), `BACKUP_EVERY_DAYS` (default 7).
-* **Emailed weekly:** each automatic backup is emailed as an attachment to **wkinsella1908@gmail.com**
+* Settings (optional): `BACKUP_DIR`, `BACKUP_KEEP` (default 45), `BACKUP_EVERY_DAYS` (default 1),
+  `BACKUP_EMAIL_EVERY_DAYS` (default 7).
+* **Emailed weekly:** once a week the latest daily backup is emailed as an attachment to **wkinsella1908@gmail.com**
   (change or clear the address under More → Backups; "Email latest backup now" sends one straight away).
   It uses the email account in More → Email & SMS settings. For a Gmail sending account, turn on 2-step
   verification and use an *app password* (smtp.gmail.com, port 587). The result of the last email is shown

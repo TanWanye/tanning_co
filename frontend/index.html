@@ -5,8 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex, nofollow">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<meta name="theme-color" content="#120e0b">
+<meta name="apple-mobile-web-app-title" content="Tanning Co">
 <title>Bed board | The Tanning Co. Coventry</title>
-<link rel="stylesheet" href="/static/css/app.css?v=20261126">
+<link rel="stylesheet" href="/static/css/app.css?v=20261202c">
 </head>
 <body>
 <header class="topbar">
@@ -31,6 +35,8 @@
     <button class="btn btn-ghost" data-action="toggle-menu" data-menu="moreMenu">More ▾</button>
     <div class="menu-list hidden" id="moreMenu">
       <button data-action="report">Daily report</button>
+      <a href="/api/offline-list" download data-offline-download>Offline list (Excel)</a>
+      <button data-action="shortcut">Desktop shortcut &amp; link</button>
       <div class="admin-only">
         <div class="sep"></div>
         <div class="label">Manager</div>
@@ -67,6 +73,12 @@
 <main class="layout">
   <section class="board" id="board" aria-live="polite"></section>
   <aside class="side">
+    <div class="panel offline-reminder hidden" id="offlineReminder">
+      <h3>Offline list</h3>
+      <p class="muted small">Download today's list so you can carry on if the internet goes down.</p>
+      <div class="form-actions start"><a class="btn btn-sm" href="/api/offline-list" download data-offline-download>Download</a>
+      <button class="btn btn-sm btn-ghost" data-action="offline-later">Not today</button></div>
+    </div>
     <div class="panel">
       <h3>Waiting list <span class="badge-count" id="waitCount">0</span></h3>
       <div id="waitList"></div>
@@ -86,6 +98,6 @@
 <div id="modalRoot"></div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
-<script src="/static/js/staff.js?v=20261126"></script>
+<script src="/static/js/staff.js?v=20261202c"></script>
 </body>
 </html>

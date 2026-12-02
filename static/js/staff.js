@@ -288,7 +288,7 @@
     return '<button class="result" data-action="open-customer" data-id="' + c.id + '">' +
       '<span><span class="r-name">' + esc(c.name) + '</span><br><span class="r-meta">#' + esc(c.customer_number || c.id) + ' · ' + esc(c.phone) +
       (c.shop ? ' · ' + esc(c.shop) : '') + '</span></span>' +
-      '<span class="r-mins">' + (c.remaining_minutes || 0) + ' min</span></button>';
+      '<span class="r-mins' + ((c.remaining_minutes || 0) < 0 ? ' owed-text' : '') + '">' + (c.remaining_minutes || 0) + ' min</span></button>';
   }
 
   function onSearchInput() {
@@ -379,7 +379,8 @@
     var soon = isoDate(new Date(Date.now() + 30 * 86400000));
     return '<h4 class="mt">Minutes by expiry date</h4><table class="data minutes-table"><thead><tr><th>Minutes left</th><th>Bought</th><th>Expires</th><th>From</th></tr></thead><tbody>' +
       live.map(function (b) {
-        return '<tr><td><b>' + b.minutes_left + '</b> <span class="muted small">of ' + b.minutes_added + '</span></td><td>' + ukDate(b.bought_on) + '</td>' +
+        return '<tr><td><b>' + b.minutes_left + '</b> <span class="muted small">of ' + b.minutes_added +
+          (b.paid_owed ? ' (' + b.paid_owed + ' paid back what was owed)' : '') + '</span></td><td>' + ukDate(b.bought_on) + '</td>' +
           '<td' + (b.expires_on <= soon ? ' class="expiring"' : '') + '>' + ukDate(b.expires_on) + '</td><td class="muted">' + esc(b.source || '') + '</td></tr>';
       }).join('') +
       gone.map(function (b) {
@@ -408,7 +409,7 @@
     var pkg = p.package_active ? 'Unlimited ' + esc(p.package_type) +
       '<div class="muted small">15 min a day · ends ' + ukDate(p.package_expires) + '</div>' +
       '<div class="small ' + (p.package_left_today ? 'ok-text' : 'error-text') + '">Today: ' + p.package_left_today + ' min left</div>' : '<span class="muted">None</span>';
-    var canStart = (p.remaining_minutes || 0) > 0 || (p.package_active && p.package_left_today > 0);
+    var canStart = canUseMinutes(p) || (p.package_active && p.package_left_today > 0);
 
     var todayIso = isoDate(new Date());
     var hist = history.length ? history.map(function (o) {
@@ -427,7 +428,11 @@
       (p.email ? ' · ' + esc(p.email) : '') + (p.postcode ? ' · ' + esc(p.postcode) : '') + (p.shop ? ' · ' + esc(p.shop) : '') + '</div></div></div>' +
       alerts + '<div class="tags">' + tags.join('') + '</div>' +
       '<div class="stats">' +
-        '<div class="stat"><div class="k">Minutes left</div><div class="v gold">' + (p.remaining_minutes || 0) + '</div></div>' +
+        ((p.remaining_minutes || 0) < 0
+          ? '<div class="stat owed"><div class="k">Minutes left</div><div class="v">' + p.remaining_minutes + '</div>' +
+            '<div class="muted small">Owes ' + (-p.remaining_minutes) + ' min – taken off their next purchase. Can go to -' + (p.max_owed_minutes || 30) + '</div></div>'
+          : '<div class="stat"><div class="k">Minutes left</div><div class="v gold">' + (p.remaining_minutes || 0) + '</div>' +
+            (!p.package_active ? '<div class="muted small">Can go to -' + (p.max_owed_minutes || 30) + ' if needed</div>' : '') + '</div>') +
         '<div class="stat"><div class="k">Package</div><div class="v small">' + pkg + '</div></div>' +
         '<div class="stat"><div class="k">Visits</div><div class="v">' + (p.visits || 0) + '</div></div>' +
         '<div class="stat"><div class="k">Next to expire</div><div class="v small">' +
@@ -471,7 +476,9 @@
   }
 
   function existingMinutesCard() {
-    return '<div class="section-label">Existing minutes</div><div class="products">' +
+    var done = state.customer && state.customer.existing_minutes_added;
+    if (done && !isAdmin()) return '';
+    return '<div class="section-label">Existing minutes' + (done ? ' <span class="muted small">· already carried over once (managers only)</span>' : '') + '</div><div class="products">' +
       '<button class="product existing" data-action="existing-minutes"><div class="p-name">Add existing minutes</div>' +
       '<div class="p-price">Any amount</div><div class="p-cat">No charge · minutes the customer already has</div></button></div>';
   }
@@ -507,9 +514,9 @@
       var r = await api('/api/backups');
       closeAllModals();
       openModal('Backups',
-        '<p class="muted mb">Every ' + r.every_days + ' days the system saves all data (customers, minutes, sales, sessions, waiting list, staff and activity) ' +
+        '<p class="muted mb">' + (r.every_days == 1 ? 'Every day' : 'Every ' + r.every_days + ' days') + ' the system saves all data (customers, minutes, sales, sessions, waiting list, staff and activity) ' +
         'to an Excel file. The newest ' + r.keep + ' are kept. Download one regularly and keep it somewhere safe, away from this system.</p>' +
-        '<form data-form="backup-email" class="backup-email"><div class="section-label">Email each weekly backup to</div>' +
+        '<form data-form="backup-email" class="backup-email"><div class="section-label">Email a backup once a week to</div>' +
         '<div class="row-inline"><input type="email" name="email_to" value="' + esc(r.email_to) + '" placeholder="Leave blank to stop emails">' +
         '<button class="btn btn-ghost" type="submit">Save</button>' +
         '<button class="btn btn-ghost" type="button" data-action="backup-email-now">Email latest backup now</button></div>' +
@@ -550,8 +557,9 @@
       (p.note ? '<br><br><b>' + esc(p.note) + '.</b>' : ''), 'Add ' + money(p.price));
     if (!ok) return;
     try {
-      await api('/api/orders', { body: { customer_id: c.id, items: [{ id: p.id, name: p.name, price: p.price, qty: 1 }], discount: 0, payment_method: 'Add to Account', total: p.price, shop: shopForNew() || c.shop || 'Unknown' } });
-      toast(p.name + ' added to ' + c.name + '\'s account');
+      var res = await api('/api/orders', { body: { customer_id: c.id, items: [{ id: p.id, name: p.name, price: p.price, qty: 1 }], discount: 0, payment_method: 'Add to Account', total: p.price, shop: shopForNew() || c.shop || 'Unknown' } });
+      toast(p.name + ' added to ' + c.name + '\'s account' +
+        (res.owed_paid_back ? ' – ' + res.owed_paid_back + ' min they owed taken off, balance now ' + res.balance + ' min' : ''));
       if (p.note) toast('Reminder: ' + p.note);
       openCustomer(c.id);
       loadQueue();
@@ -599,19 +607,31 @@
     return html;
   }
 
+  // Balance can go down to -30; the minus is taken off the next purchase.
+  function canUseMinutes(c) { return (c.minutes_available != null ? c.minutes_available : (c.remaining_minutes || 0)) > 0; }
+  function balanceText(c) {
+    var b = c.remaining_minutes || 0;
+    return b < 0 ? b + ' min (owes ' + (-b) + ')' : b + ' min';
+  }
+
   function openUseMinutes(c, roomId) {
     state.customer = c;
     var bal = c.remaining_minutes || 0;
     var pkgLeft = c.package_active ? (c.package_left_today || 0) : 0;
     var usePkg = pkgLeft > 0;
+    var canMins = canUseMinutes(c);
     closeAllModals();
     var pay = '';
-    if (c.package_active || bal > 0) {
+    if (!c.package_active && bal < 15 && canMins) {
+      pay = '<div class="alert warn">' + esc(c.name) + ' has ' + balanceText(c) + '. If this session is longer they go into minus ' +
+        '(max -' + (c.max_owed_minutes || 30) + ') – up to <b>' + c.minutes_available + ' min</b> can be used now. The minus comes off their next purchase.</div>';
+    }
+    if (c.package_active && (pkgLeft > 0 || canMins)) {
       pay = '<div class="section-label">Pay with</div><div class="pay-choice">' +
         (c.package_active ? '<label class="check"><input type="radio" name="pay" value="package"' + (usePkg ? ' checked' : '') + (pkgLeft ? '' : ' disabled') + '>' +
           '<span><b>Unlimited ' + esc(c.package_type) + '</b> – ' + pkgLeft + ' of 15 min left today</span></label>' : '') +
-        (bal > 0 ? '<label class="check"><input type="radio" name="pay" value="minutes"' + (usePkg ? '' : ' checked') + '>' +
-          '<span><b>Minutes balance</b> – ' + bal + ' min</span></label>' : '') + '</div>';
+        (canMins ? '<label class="check"><input type="radio" name="pay" value="minutes"' + (usePkg ? '' : ' checked') + '>' +
+          '<span><b>Minutes balance</b> – ' + balanceText(c) + '</span></label>' : '') + '</div>';
     }
     openModal('Start session – ' + c.name,
       '<form data-form="use-minutes" data-customer="' + c.id + '">' + pay +
@@ -752,6 +772,71 @@
   }
 
   // ------------------------------------------------------------------ click actions
+  // ------------------------------------------------------------------ offline list reminder (once a day, per computer)
+  function todayKey() { return isoDate(new Date()); }
+  function storeGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function storeSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } }
+  function showOfflineReminder() {
+    var due = storeGet('ttcOfflineList') !== todayKey() && storeGet('ttcOfflineLater') !== todayKey();
+    $('offlineReminder').classList.toggle('hidden', !due);
+  }
+  document.addEventListener('click', function (e) {
+    if (e.target.closest('[data-offline-download]')) {
+      storeSet('ttcOfflineList', todayKey());
+      setTimeout(showOfflineReminder, 300);
+      toast('Offline list downloading – it\'s in your Downloads folder');
+    }
+  });
+
+  // ------------------------------------------------------------------ desktop shortcut
+  var installPrompt = null;
+  window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installPrompt = e; });
+  window.addEventListener('appinstalled', function () { installPrompt = null; toast('Installed – look for The Tanning Co. on your desktop / start menu'); });
+
+  function isInstalled() {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  }
+
+  async function openShortcut() {
+    var link = location.origin + '/login';
+    try { link = (await api('/api/shortcut-link')).url; } catch (e) { /* use this page's address */ }
+    state.shortcutLink = link;
+    var ua = navigator.userAgent;
+    var ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var mac = /Macintosh/.test(ua) && !ios;
+    var edge = /Edg\//.test(ua);
+    var install;
+    if (isInstalled()) {
+      install = '<p class="ok-text">The app is already installed on this device.</p>';
+    } else if (installPrompt) {
+      install = '<button class="btn" data-action="install-app">Install on this computer</button>' +
+        '<p class="muted small mt">Adds a Tanning Co. icon to the desktop / start menu that opens the system in its own window.</p>';
+    } else if (ios) {
+      install = '<p class="muted small">In Safari, tap <b>Share</b> then <b>Add to Home Screen</b>.</p>';
+    } else if (mac && !/Chrome|Edg/.test(ua)) {
+      install = '<p class="muted small">In Safari, choose <b>File → Add to Dock</b>. Or use the Mac shortcut file below.</p>';
+    } else {
+      install = '<p class="muted small">In ' + (edge ? 'Edge, open the <b>…</b> menu → <b>Apps</b> → <b>Install this site as an app</b>.'
+        : 'Chrome, click the install icon at the right of the address bar, or open the <b>⋮</b> menu → <b>Cast, save and share</b> → <b>Install page as app</b>.') + '</p>';
+    }
+    var mail = 'mailto:?subject=' + encodeURIComponent('The Tanning Co. staff system') +
+      '&body=' + encodeURIComponent('Here is the link to the staff system:\n' + link + '\n\nSign in with your own username and password.');
+    openModal('Desktop shortcut & link',
+      '<div class="shortcut">' +
+      '<div class="section-label">This computer</div>' + install +
+      '<div class="section-label mt">Share with the team</div>' +
+      '<p class="muted small mb">The link opens the sign-in page. Everyone signs in with their own login – managers get the manager options, staff get the staff options. Never share passwords.</p>' +
+      '<div class="copy-row"><input type="text" readonly value="' + esc(link) + '" aria-label="Staff system link" data-shortcut-link>' +
+      '<button class="btn" data-action="copy-link">Copy link</button></div>' +
+      '<div class="form-actions start">' +
+      (navigator.share ? '<button class="btn btn-ghost" data-action="share-link">Share…</button>' : '') +
+      '<a class="btn btn-ghost" href="' + esc(mail) + '">Email link</a>' +
+      '<a class="btn btn-ghost" href="/api/shortcut/windows" download>Windows shortcut file</a>' +
+      '<a class="btn btn-ghost" href="/api/shortcut/mac" download>Mac shortcut file</a></div>' +
+      '<p class="muted small mt">Shortcut files: save to the desktop, or send to someone to save on theirs. Double-click to open the sign-in page.</p>' +
+      '</div>');
+  }
+
   var actions = {
     'close-modal': function () { closeModal(); },
     'toggle-menu': function (el) {
@@ -807,7 +892,7 @@
     'pick-customer-for-bed': async function (el) {
       try {
         var c = await api('/api/customers/' + el.dataset.id);
-        if ((c.remaining_minutes || 0) < 1 && !(c.package_active && c.package_left_today > 0)) {
+        if (!canUseMinutes(c) && !(c.package_active && c.package_left_today > 0)) {
           state.customer = c;
           toast(c.name + ' has no minutes or package time left today – add courses first', true);
           openCustomer(c.id);
@@ -829,6 +914,25 @@
         '<button class="btn" type="submit">ID checked – customer is 18+</button></div></form>', { noFocus: true });
     },
     'existing-minutes': function () { openExistingMinutes(); },
+    'shortcut': function () { openShortcut(); },
+    'offline-later': function () { storeSet('ttcOfflineLater', todayKey()); showOfflineReminder(); },
+    'install-app': async function () {
+      if (!installPrompt) return;
+      installPrompt.prompt();
+      var choice = await installPrompt.userChoice;
+      installPrompt = null;
+      if (choice && choice.outcome === 'accepted') closeModal();
+    },
+    'copy-link': async function () {
+      var inp = topModal().querySelector('[data-shortcut-link]');
+      try { await navigator.clipboard.writeText(state.shortcutLink); }
+      catch (e) { inp.select(); document.execCommand('copy'); }
+      toast('Link copied');
+    },
+    'share-link': async function () {
+      try { await navigator.share({ title: 'The Tanning Co. staff system', text: 'Sign in with your own login', url: state.shortcutLink }); }
+      catch (e) { /* cancelled */ }
+    },
     backups: openBackups,
     'backup-email-now': async function (el) {
       el.disabled = true; el.textContent = 'Sending…';
@@ -952,11 +1056,11 @@
       if (!room) throw new Error('Choose a free bed – or tap a bed in use to add them to its waiting list');
       if (!minutes) throw new Error('Enter the number of minutes');
       var pay = f.querySelector('input[name=pay]:checked');
-      await api('/api/use-minutes', { body: { customer_id: Number(f.dataset.customer), minutes: minutes, room_id: room,
+      var res = await api('/api/use-minutes', { body: { customer_id: Number(f.dataset.customer), minutes: minutes, room_id: room,
                                                use_package: pay ? pay.value === 'package' : null } });
       closeAllModals();
       state.pendingBed = null;
-      toast(minutes + (minutes === 1 ? ' minute' : ' minutes') + ' started');
+      toast(minutes + (minutes === 1 ? ' minute' : ' minutes') + ' started' + (res.minus_note || ''));
       loadRooms(true);
     },
     'backup-email': async function (f) {
@@ -1111,6 +1215,7 @@
     $('userRole').textContent = isAdmin() ? 'Manager' : 'Staff';
     document.querySelectorAll('.admin-only').forEach(function (el) { el.classList.toggle('hidden', !isAdmin()); });
     renderBoard();
+    showOfflineReminder();
     try { state.products = await api('/api/products'); } catch (e) { /* ignore */ }
     loadRooms(true); loadQueue(); loadSignups(); loadWaitlist(true);
     setInterval(tick, 1000);

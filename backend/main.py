@@ -13,7 +13,7 @@ Security model
 """
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 from typing import List, Optional
 from contextlib import contextmanager
@@ -140,6 +140,7 @@ def init_db():
         ]:
             add_column(c, "customers", col, typ)
         add_column(c, "customers", "id_type", "TEXT")
+        add_column(c, "customers", "owed_minutes", "INTEGER DEFAULT 0")   # minutes used on credit (up to 30)
         # Loyalty points have been withdrawn: remove the column and every stored balance
         if "loyalty" in [r[1] for r in c.execute("PRAGMA table_info(customers)").fetchall()]:
             try:
@@ -162,6 +163,7 @@ def init_db():
         )''')
         c.execute("CREATE INDEX IF NOT EXISTS idx_batches_customer ON minute_batches (customer_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_batches_expiry ON minute_batches (expires_on)")
+        add_column(c, "minute_batches", "paid_owed", "INTEGER DEFAULT 0")   # minutes of this lot that cleared a minus balance
         # Balances from before expiry tracking: carried over, expiring 12 months from the upgrade
         for row in c.execute("""SELECT id, remaining_minutes FROM customers WHERE remaining_minutes > 0
                                 AND id NOT IN (SELECT DISTINCT customer_id FROM minute_batches)""").fetchall():
@@ -400,21 +402,64 @@ def add_months(d: date, months: int) -> date:
             continue
 
 
+MAX_OWED_MINUTES = 30   # customers can go up to 30 minutes into minus; it comes off their next purchase
+
+
 def recalc_minutes(c, customer_id):
+    """Balance = minutes in date lots minus any minutes owed (can be negative, down to -30)."""
     c.execute("""UPDATE customers SET remaining_minutes =
                    (SELECT COALESCE(SUM(minutes_left), 0) FROM minute_batches WHERE customer_id = ? AND minutes_left > 0)
+                   - COALESCE(owed_minutes, 0)
                  WHERE id = ?""", (customer_id, customer_id))
 
 
+def lot_minutes(c, customer_id) -> int:
+    return c.execute("SELECT COALESCE(SUM(minutes_left), 0) FROM minute_batches WHERE customer_id = ? AND minutes_left > 0",
+                     (customer_id,)).fetchone()[0]
+
+
+def owed_minutes(c, customer_id) -> int:
+    row = c.execute("SELECT COALESCE(owed_minutes, 0) FROM customers WHERE id = ?", (customer_id,)).fetchone()
+    return row[0] if row else 0
+
+
 def add_minutes(c, customer_id, minutes, bought_on: date, expires_on: date, source, order_id=None):
-    c.execute("""INSERT INTO minute_batches (customer_id, minutes_added, minutes_left, bought_on, expires_on, source, order_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
-              (customer_id, minutes, minutes, bought_on.isoformat(), expires_on.isoformat(), source, order_id))
+    """Add a lot of minutes. Anything owed (minus balance) is paid back from it first. Returns minutes paid back."""
+    owed = owed_minutes(c, customer_id)
+    pay_back = min(owed, minutes)
+    c.execute("""INSERT INTO minute_batches (customer_id, minutes_added, minutes_left, bought_on, expires_on, source, order_id, paid_owed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+              (customer_id, minutes, minutes - pay_back, bought_on.isoformat(), expires_on.isoformat(), source, order_id, pay_back))
+    if pay_back:
+        c.execute("UPDATE customers SET owed_minutes = owed_minutes - ? WHERE id = ?", (pay_back, customer_id))
     recalc_minutes(c, customer_id)
+    return pay_back
 
 
-def take_minutes(c, customer_id, minutes):
-    """Use minutes, soonest-expiring first. Returns how many were actually taken."""
+def minutes_available(c, customer_id, allow_minus=True) -> int:
+    """How many minutes can be used now: the balance plus what's left of the 30-minute minus allowance."""
+    lots = lot_minutes(c, customer_id)
+    if not allow_minus:
+        return max(0, lots - owed_minutes(c, customer_id))
+    return lots + MAX_OWED_MINUTES - owed_minutes(c, customer_id)
+
+
+def not_enough_minutes(name, balance, available, allow_minus=True):
+    if allow_minus:
+        return HTTPException(400, f"Not enough minutes - {name} has {balance} min and can only go to -{MAX_OWED_MINUTES}. "
+                                  f"The most they can use now is {max(0, available)} min - add courses first")
+    return HTTPException(400, f"Not enough minutes - {name} has {max(0, balance)} min (customers with an unlimited package "
+                              f"can't go into minus)")
+
+
+def minus_note(c, customer_id, name) -> str:
+    bal = c.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (customer_id,)).fetchone()[0] or 0
+    return f" - {name} is now on {bal} min (owes {-bal}, taken off their next purchase)" if bal < 0 else ""
+
+
+def take_minutes(c, customer_id, minutes, allow_minus=False):
+    """Use minutes, soonest-expiring first. With allow_minus, any shortfall is added to what they owe.
+    Returns how many were taken from their lots."""
     need = minutes
     for b in c.execute("""SELECT id, minutes_left FROM minute_batches WHERE customer_id = ? AND minutes_left > 0
                           AND expires_on > ? ORDER BY expires_on, id""", (customer_id, today().isoformat())).fetchall():
@@ -423,6 +468,8 @@ def take_minutes(c, customer_id, minutes):
         use = min(need, b["minutes_left"])
         c.execute("UPDATE minute_batches SET minutes_left = minutes_left - ? WHERE id = ?", (use, b["id"]))
         need -= use
+    if need > 0 and allow_minus:
+        c.execute("UPDATE customers SET owed_minutes = COALESCE(owed_minutes, 0) + ? WHERE id = ?", (need, customer_id))
     recalc_minutes(c, customer_id)
     return minutes - need
 
@@ -490,9 +537,11 @@ def start_session(c, customer_id, room_id, minutes, use_package=None, who=""):
                   (customer_id, today().isoformat(), minutes, room["name"]))
         paid = "package"
     else:
-        if (customer["remaining_minutes"] or 0) < minutes:
-            raise HTTPException(400, f"Not enough minutes - {customer['name']} has {customer['remaining_minutes'] or 0}")
-        take_minutes(c, customer_id, minutes)
+        allow_minus = not pkg["package_active"]   # package holders stick to 15 min a day + any minutes they've bought
+        available = minutes_available(c, customer_id, allow_minus)
+        if minutes > available:
+            raise not_enough_minutes(customer["name"], customer["remaining_minutes"] or 0, available, allow_minus)
+        take_minutes(c, customer_id, minutes, allow_minus=allow_minus)
         paid = "minutes"
     c.execute("UPDATE customers SET visits = visits + 1 WHERE id = ?", (customer_id,))
     c.execute("""UPDATE rooms SET status = 'occupied', customer_name = ?, customer_id = ?, prepaid = 1, paid_with = ?,
@@ -568,7 +617,7 @@ def check_password(pw: str):
 CUSTOMER_FIELDS = """id, name, phone, email, orders, visits, avg_spend, remaining_minutes, id_type,
     created_at, postcode, shop, customer_number, package_type, package_expires, dob, skin_type,
     declaration_at, marketing_email, marketing_sms, consent_updated_at, source, id_checked_at,
-    id_checked_by, (pin_hash IS NOT NULL) AS has_pin"""
+    id_checked_by, (pin_hash IS NOT NULL) AS has_pin, COALESCE(owed_minutes, 0) AS owed_minutes"""
 
 
 def next_customer_number(c) -> int:
@@ -582,7 +631,7 @@ init_db()
 # Access control middleware - every /api route is closed unless listed here
 # ---------------------------------------------------------------------------
 PUBLIC_PATHS = {
-    "/login", "/customer", "/robots.txt", "/healthz", "/unsubscribe", "/favicon.ico",
+    "/login", "/customer", "/robots.txt", "/healthz", "/unsubscribe", "/favicon.ico", "/manifest.webmanifest",
     "/api/auth/login", "/api/auth/status",
     "/api/public/register",
     "/api/customer/login", "/api/customer/logout", "/api/customer/me", "/api/customer/my-history",
@@ -1002,14 +1051,24 @@ def get_customer(customer_id: int):
         d = dict(row)
         d["next_expiry_minutes"], d["next_expiry_on"] = next_expiry(conn, customer_id)
         d.update(package_status(conn, customer_id))
+        d["existing_minutes_added"] = existing_minutes_added(conn, customer_id)
+        d["max_owed_minutes"] = MAX_OWED_MINUTES
+        d["minutes_available"] = minutes_available(conn, customer_id, not d["package_active"])
     return d
+
+
+def existing_minutes_added(conn, customer_id: int) -> bool:
+    """True once existing minutes have been carried over for this customer."""
+    return conn.execute("SELECT 1 FROM orders WHERE customer_id = ? AND payment_method = 'Existing minutes' LIMIT 1",
+                        (customer_id,)).fetchone() is not None
 
 
 @app.get("/api/customer/{customer_id}/minutes")
 def customer_minute_batches(customer_id: int):
     """Minutes by purchase, with what's left and when it expires."""
     with db() as conn:
-        rows = conn.execute("""SELECT id, minutes_added, minutes_left, bought_on, expires_on, source, expired_minutes
+        rows = conn.execute("""SELECT id, minutes_added, minutes_left, bought_on, expires_on, source, expired_minutes,
+                                      COALESCE(paid_owed, 0) AS paid_owed
                                FROM minute_batches WHERE customer_id = ? ORDER BY (minutes_left > 0) DESC, expires_on, id
                                LIMIT 40""", (customer_id,)).fetchall()
     return [dict(r) for r in rows]
@@ -1030,20 +1089,26 @@ def add_existing_minutes(customer_id: int, data: ExistingMinutes, request: Reque
     expires = add_months(bought, MINUTES_VALID_MONTHS)
     if expires <= t:
         raise HTTPException(400, f"Minutes bought on {bought.strftime('%d/%m/%Y')} have already expired (12 months)")
+    is_manager = request.state.user["role"] == "admin"
     with db() as conn:
         c = conn.cursor()
+        c.execute("BEGIN IMMEDIATE")
         cust = c.execute("SELECT name FROM customers WHERE id = ?", (customer_id,)).fetchone()
         if not cust:
             raise HTTPException(404, "Customer not found")
+        if not is_manager and existing_minutes_added(c, customer_id):
+            raise HTTPException(403, "Existing minutes have already been carried over for this customer. Ask a manager to add more.")
         items = f"Existing minutes: {data.minutes} min (bought {bought.strftime('%d/%m/%Y')})"
         c.execute("""INSERT INTO orders (customer_id, total, discount, payment_method, items, shop, staff)
                      VALUES (?, 0, 0, 'Existing minutes', ?, NULL, ?)""", (customer_id, items, staff_name(request)))
         oid = c.lastrowid
         c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (expires.isoformat(), oid))
-        add_minutes(c, customer_id, data.minutes, bought, expires, "existing", oid)
-    audit(request, "existing_minutes_added", f"#{customer_id} {cust['name']}: {data.minutes} min, bought {bought}, expires {expires}")
+        paid_back = add_minutes(c, customer_id, data.minutes, bought, expires, "existing", oid)
+    audit(request, "existing_minutes_added", f"#{customer_id} {cust['name']}: {data.minutes} min, bought {bought}, expires {expires}"
+                                             + (f", {paid_back} owed min paid back" if paid_back else ""))
     return {"ok": True, "expires_on": expires.isoformat(),
-            "message": f"{data.minutes} existing minutes added to {cust['name']} (expire {expires.strftime('%d/%m/%Y')})"}
+            "message": f"{data.minutes} existing minutes added to {cust['name']} (expire {expires.strftime('%d/%m/%Y')})"
+                       + (f" - {paid_back} min they owed taken off" if paid_back else "")}
 
 
 def validate_customer_fields(data: CustomerCreate):
@@ -1224,6 +1289,7 @@ def create_order(order: OrderCreate, request: Request):
 
         t = today()
         order_expires = None
+        paid_back = 0
         for name, _, qty, cat, mins, code in priced:
             if code in ("UNL_WEEK", "UNL_MONTH"):
                 # Unlimited packages give 15 min a day (no minutes balance). A new package bought while one is
@@ -1237,12 +1303,14 @@ def create_order(order: OrderCreate, request: Request):
                           ("weekly" if code == "UNL_WEEK" else "monthly", expires.isoformat(), order.customer_id))
             else:
                 expires = add_months(t, MINUTES_VALID_MONTHS)
-                add_minutes(c, order.customer_id, mins * qty, t, expires, name, order_id)
+                paid_back += add_minutes(c, order.customer_id, mins * qty, t, expires, name, order_id)
             order_expires = max(order_expires or expires, expires)
         if order_expires:
             c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (order_expires.isoformat(), order_id))
-    audit(request, "order_created", f"#{order_id} customer #{order.customer_id}: {items_str} £{total:.2f}")
-    return {"order_id": order_id, "total": total, "message": "Order created"}
+        balance = c.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (order.customer_id,)).fetchone()[0]
+    audit(request, "order_created", f"#{order_id} customer #{order.customer_id}: {items_str} £{total:.2f}"
+                                    + (f" ({paid_back} owed min paid back)" if paid_back else ""))
+    return {"order_id": order_id, "total": total, "message": "Order created", "owed_paid_back": paid_back, "balance": balance}
 
 
 @app.get("/api/queue")
@@ -1308,9 +1376,11 @@ def finish_session(room_id: int, request: Request):
 def use_minutes(data: UseMinutes, request: Request):
     """Start a customer on a bed: minutes come off their package allowance or their balance."""
     with db() as conn:
-        customer, room, paid = start_session(conn.cursor(), data.customer_id, data.room_id, data.minutes, data.use_package)
-    audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({data.minutes} min, {paid})")
-    return {"message": "Bed assigned", "minutes_used": data.minutes, "paid_with": paid}
+        c = conn.cursor()
+        customer, room, paid = start_session(c, data.customer_id, data.room_id, data.minutes, data.use_package)
+        note = minus_note(c, data.customer_id, customer["name"])
+    audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({data.minutes} min, {paid}){note}")
+    return {"message": "Bed assigned", "minutes_used": data.minutes, "paid_with": paid, "minus_note": note}
 
 
 def purchase_history(conn, customer_id, limit=30):
@@ -1399,8 +1469,11 @@ def add_to_waitlist(data: WaitlistAdd, request: Request):
                     raise HTTPException(400, f"{name} doesn't have an unlimited package running")
                 if data.minutes > pkg["package_left_today"]:
                     raise HTTPException(400, f"Unlimited package: {name} has {pkg['package_left_today']} min left today")
-            elif (cust["remaining_minutes"] or 0) < data.minutes:
-                raise HTTPException(400, f"Not enough minutes - {name} has {cust['remaining_minutes'] or 0}")
+            else:
+                allow_minus = not pkg["package_active"]
+                available = minutes_available(conn, data.customer_id, allow_minus)
+                if data.minutes > available:
+                    raise not_enough_minutes(name, cust["remaining_minutes"] or 0, available, allow_minus)
         conn.execute("INSERT INTO waitlist (room_id, customer_id, customer_name, shop, minutes, use_package) VALUES (?, ?, ?, ?, ?, ?)",
                      (data.room_id, data.customer_id, name, shop, data.minutes if data.customer_id else None, 1 if use_pkg else 0))
     extra = f", {data.minutes} min" if data.customer_id else ""
@@ -1426,8 +1499,9 @@ def start_from_waitlist(wait_id: int, data: WaitlistStart, request: Request):
                 raise HTTPException(400, f"No free bed at {w['shop']} yet")
             room_id = free[0]["id"]
         customer, room, paid = start_session(c, w["customer_id"], room_id, w["minutes"], bool(w["use_package"]))
-    audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({w['minutes']} min, {paid}, from waiting list)")
-    return {"message": f"{customer['name']} started on {room['name']} - {w['minutes']} min", "room_id": room_id}
+        note = minus_note(c, w["customer_id"], customer["name"])
+    audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({w['minutes']} min, {paid}, from waiting list){note}")
+    return {"message": f"{customer['name']} started on {room['name']} - {w['minutes']} min{note}", "room_id": room_id}
 
 
 @app.delete("/api/waitlist/{wait_id}")
@@ -1534,16 +1608,17 @@ def export_customers(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# Backups: every table saved to an Excel file once a week (and on demand)
+# Backups: every table saved to an Excel file once a day (and on demand); emailed once a week
 # ---------------------------------------------------------------------------
 BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(os.path.dirname(DB_PATH) or ".", "backups"))
-BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "12"))          # weekly files kept (about 3 months)
-BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_EVERY_DAYS", "7"))
+BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "45"))          # daily files kept (about 6 weeks)
+BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_EVERY_DAYS", "1"))
+BACKUP_EMAIL_EVERY_DAYS = float(os.environ.get("BACKUP_EMAIL_EVERY_DAYS", "7"))
 BACKUP_NAME_RE = re.compile(r"^tanning-co-backup_\d{4}-\d{2}-\d{2}_\d{6}(_manual)?\.xlsx$")
 _backup_lock = threading.Lock()
 
 BACKUP_SHEETS = [
-    ("Customers", f"""SELECT customer_number, name, phone, email, postcode, shop, dob, skin_type, remaining_minutes,
+    ("Customers", f"""SELECT customer_number, name, phone, email, postcode, shop, dob, skin_type, remaining_minutes, owed_minutes,
                              package_type, package_expires, visits, orders, avg_spend, marketing_email, marketing_sms,
                              consent_updated_at, declaration_at, source, id_checked_at, id_checked_by, id_type, created_at, id
                       FROM customers ORDER BY id"""),
@@ -1593,7 +1668,7 @@ def make_backup(manual=False):
             for sheet, df in frames:
                 df.to_excel(xw, sheet_name=sheet, index=False)
         os.replace(tmp, path)
-        # keep only the newest weekly files; manual ones count too
+        # keep only the newest files; manual ones count too
         for old in list_backups()[BACKUP_KEEP:]:
             try:
                 os.remove(os.path.join(BACKUP_DIR, old["name"]))
@@ -1685,7 +1760,7 @@ def get_backups():
     status = get_setting("backup_email_status", "")
     with db() as conn:
         es = conn.execute("SELECT smtp_host FROM email_settings WHERE id = 1").fetchone()
-    return {"backups": list_backups(), "every_days": BACKUP_EVERY_DAYS, "keep": BACKUP_KEEP,
+    return {"backups": list_backups(), "every_days": BACKUP_EVERY_DAYS, "keep": BACKUP_KEEP, "email_every_days": BACKUP_EMAIL_EVERY_DAYS,
             "email_to": get_setting("backup_email_to", ""), "email_ready": bool(es and es["smtp_host"]),
             "last_email_ok": status.startswith("OK|") if status else None, "last_email": status.split("|", 1)[-1] if status else ""}
 
@@ -1706,16 +1781,176 @@ def download_backup(name: str, request: Request):
                         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+# ---------------------------------------------------------------------------
+# Offline list: every customer's balance in one Excel file, for when the internet is down
+# ---------------------------------------------------------------------------
+def build_offline_list() -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from openpyxl.formatting.rule import CellIsRule
+    t = today()
+    made = datetime.now(_UK).strftime("%d/%m/%Y %H:%M") if _UK else now_str()
+    uk = lambda iso: date.fromisoformat(iso[:10]).strftime("%d/%m/%Y") if iso else ""
+    with db() as conn:
+        expire_due(conn)
+        rows = conn.execute("""SELECT id, customer_number, name, phone, shop, dob, skin_type, remaining_minutes,
+                                      COALESCE(owed_minutes, 0) AS owed, id_checked_at
+                               FROM customers ORDER BY name COLLATE NOCASE""").fetchall()
+        data = []
+        for r in rows:
+            pkg = package_status(conn, r["id"])
+            n_min, n_on = next_expiry(conn, r["id"])
+            age = None
+            if r["dob"]:
+                try:
+                    age = age_on(date.fromisoformat(r["dob"]), t)
+                except ValueError:
+                    pass
+            can_use = minutes_available(conn, r["id"], not pkg["package_active"])
+            notes = []
+            if age is not None and age < 18:
+                notes.append("UNDER 18 - NO SUNBED")
+            if not r["id_checked_at"]:
+                notes.append("ID not checked")
+            if (r["remaining_minutes"] or 0) < 0:
+                notes.append(f"Owes {-(r['remaining_minutes'] or 0)} min")
+            data.append([
+                r["customer_number"] or r["id"], r["name"], r["phone"], r["shop"] or "",
+                r["remaining_minutes"] or 0, max(0, can_use),
+                (f"Unlimited {pkg['package_type']}" if pkg["package_active"] else ""),
+                uk(pkg["package_expires"]) if pkg["package_active"] else "",
+                (pkg["package_left_today"] if pkg["package_active"] else ""),
+                (f"{n_min} min on {uk(n_on)}" if n_on else ""),
+                "Yes" if r["id_checked_at"] else "No", r["skin_type"] or "", "; ".join(notes)])
+
+    wb = Workbook()
+    dark, light = PatternFill("solid", fgColor="2B211A"), PatternFill("solid", fgColor="FFF1E6")
+    head_font, title_font = Font(bold=True, color="FFFFFF"), Font(bold=True, size=14)
+    thin = Border(bottom=Side(style="thin", color="D9C9BB"))
+    red = Font(color="C00000", bold=True)
+
+    def sheet_head(ws, title, headers, widths):
+        ws["A1"] = title
+        ws["A1"].font = title_font
+        ws.append(headers)
+        for i, w in enumerate(widths, start=1):
+            c = ws.cell(row=2, column=i)
+            c.font, c.fill = head_font, dark
+            c.alignment = Alignment(wrap_text=True, vertical="center")
+            ws.column_dimensions[c.column_letter].width = w
+        ws.row_dimensions[2].height = 32
+        ws.freeze_panes = "A3"
+        ws.print_title_rows = "1:2"
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.oddFooter.center.text = f"The Tanning Co. offline list - made {made} - page &P of &N"
+
+    # How to use
+    ws = wb.active
+    ws.title = "How to use"
+    ws.column_dimensions["A"].width = 110
+    lines = [
+        ("The Tanning Co. - offline list", title_font),
+        (f"Made {made}. Balances are as they were at that time.", Font(bold=True, color="C00000")),
+        ("", None),
+        ("Use this only when the system can't be reached (internet or website down).", Font(bold=True)),
+        ("1. Find the customer on the Customers sheet (Ctrl+F) and check 'Can use now' before starting the bed.", None),
+        ("2. Write every session on the Session log sheet, and every sale on the Sales log sheet.", None),
+        ("3. When the system is back, enter each line in the system (Start session / Add courses to account),", None),
+        ("   then tick 'Entered in system' so nothing is entered twice.", None),
+        ("", None),
+        ("Rules", Font(bold=True)),
+        ("- Minutes customers can go into minus down to -30. 'Can use now' already includes this.", None),
+        ("- Unlimited weekly/monthly: up to 15 min a day until the package ends. No minus on packages.", None),
+        ("- 'Package min left today' is what was left when this list was made.", None),
+        ("- Never let anyone under 18 use a sunbed. Check ID if it says 'ID not checked'.", None),
+        ("- The other salon may have used minutes since this list was made - if in doubt, ring them.", None),
+        ("", None),
+        ("This file holds customers' personal details. Keep it on the salon computer only and delete old copies.", Font(italic=True)),
+    ]
+    for i, (text, font) in enumerate(lines, start=1):
+        ws.cell(row=i, column=1, value=text)
+        if font:
+            ws.cell(row=i, column=1).font = font
+
+    # Customers
+    ws = wb.create_sheet("Customers")
+    sheet_head(ws, f"Customers - made {made}",
+               ["Customer no.", "Name", "Phone", "Salon", "Minutes left", "Can use now (incl. -30)", "Package",
+                "Package ends", "Package min left today", "Next to expire", "ID checked", "Skin type", "Notes"],
+               [12, 26, 15, 11, 10, 13, 18, 12, 12, 22, 9, 10, 34])
+    for i, row in enumerate(data):
+        ws.append(row)
+        if i % 2:
+            for c in ws[ws.max_row]:
+                c.fill = light
+        for c in ws[ws.max_row]:
+            c.border = thin
+        if "UNDER 18" in row[-1]:
+            ws.cell(row=ws.max_row, column=13).font = red
+    if data:
+        ws.auto_filter.ref = f"A2:M{ws.max_row}"
+        ws.conditional_formatting.add(f"E3:E{ws.max_row}", CellIsRule(operator="lessThan", formula=["0"], font=red))
+    else:
+        ws.append(["No customers yet"])
+
+    def log_sheet(title, headers, widths, choices):
+        ws = wb.create_sheet(title)
+        sheet_head(ws, f"{title} - write each one here, then enter it in the system when it's back", headers, widths)
+        for r in range(3, 63):
+            for col in range(1, len(headers) + 1):
+                ws.cell(row=r, column=col).border = thin
+            ws.row_dimensions[r].height = 22
+        for col, options in choices.items():
+            dv = DataValidation(type="list", formula1='"' + ",".join(options) + '"', allow_blank=True)
+            ws.add_data_validation(dv)
+            dv.add(f"{col}3:{col}62")
+
+    log_sheet("Session log", ["Date", "Time", "Salon", "Customer name", "Customer no.", "Bed", "Minutes",
+                              "Paid with", "Staff", "Entered in system"],
+              [11, 8, 11, 26, 12, 16, 9, 12, 10, 12],
+              {"C": SHOPS, "H": ["Minutes", "Package"], "J": ["Yes"]})
+    log_sheet("Sales log", ["Date", "Time", "Salon", "Customer name", "Customer no.", "What was bought", "Price £",
+                            "Paid by", "Staff", "Entered in system"],
+              [11, 8, 11, 26, 12, 26, 9, 10, 10, 12],
+              {"C": SHOPS, "H": ["Card", "Cash"], "J": ["Yes"]})
+    wb.active = 1
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+@app.get("/api/offline-list")
+def offline_list(request: Request):
+    body = build_offline_list()
+    stamp = datetime.now(_UK).strftime("%Y-%m-%d_%H%M") if _UK else datetime.now().strftime("%Y-%m-%d_%H%M")
+    audit(request, "offline_list_downloaded", "")
+    return Response(body, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="Tanning Co offline list {stamp}.xlsx"'})
+
+
+def backup_email_due():
+    last = get_setting("backup_last_emailed", "")
+    try:
+        return not last or (time.time() - float(last)) > BACKUP_EMAIL_EVERY_DAYS * 86400 - 3600
+    except ValueError:
+        return True
+
+
 def maintenance_loop():
-    """Hourly: expire minutes that are 12 months old; weekly: make an Excel backup."""
+    """Hourly: expire minutes that are 12 months old; daily: make an Excel backup (emailed once a week)."""
     while True:
         try:
             with db() as conn:
                 expire_due(conn)
             if backup_due():
                 name = make_backup()
-                if get_setting("backup_email_to", ""):
-                    send_backup_email(name)
+                if get_setting("backup_email_to", "") and backup_email_due():
+                    ok, _ = send_backup_email(name)
+                    if ok:
+                        set_setting("backup_last_emailed", str(time.time()))
         except Exception as e:      # never let the loop die
             print("Maintenance error:", e)
         time.sleep(float(os.environ.get("MAINTENANCE_INTERVAL_SECONDS", "3600")))
@@ -1984,7 +2219,8 @@ def customer_me(request: Request):
     with db() as conn:
         expire_due(conn, cid)
         row = conn.execute("""SELECT name, customer_number, remaining_minutes, visits, package_type, package_expires,
-                                     marketing_email, marketing_sms, shop FROM customers WHERE id = ?""", (cid,)).fetchone()
+                                     marketing_email, marketing_sms, shop, COALESCE(owed_minutes, 0) AS owed_minutes
+                              FROM customers WHERE id = ?""", (cid,)).fetchone()
         if not row:
             raise HTTPException(401, "Please log in")
         d = dict(row)
@@ -2028,7 +2264,64 @@ def robots():
 
 @app.get("/favicon.ico")
 def favicon():
-    return FileResponse(os.path.join(STATIC_DIR, "favicon.svg"), media_type="image/svg+xml")
+    return FileResponse(os.path.join(STATIC_DIR, "icons", "favicon.ico"), media_type="image/x-icon")
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    """Lets Chrome / Edge / Safari install the staff system as a desktop or home-screen app."""
+    return JSONResponse({
+        "name": "The Tanning Co. Staff",
+        "short_name": "Tanning Co",
+        "description": "Bed board and customer system for The Tanning Co. Coventry",
+        "id": "/",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#120e0b",
+        "theme_color": "#120e0b",
+        "icons": [
+            {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+            {"src": "/static/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }, media_type="application/manifest+json")
+
+
+def site_url(request: Request) -> str:
+    """The address staff use to reach the app (Render sits behind https)."""
+    base = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+    if base:
+        return base
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?", host or ""):
+        raise HTTPException(400, "Unexpected host")
+    return f"{scheme}://{host}"
+
+
+@app.get("/api/shortcut/{kind}")
+def desktop_shortcut(kind: str, request: Request):
+    """A desktop shortcut file that opens the staff sign-in page. Holds no login details."""
+    base = site_url(request)
+    link = base + "/login"
+    if kind == "windows":
+        body = f"[InternetShortcut]\r\nURL={link}\r\nIconIndex=0\r\nIconFile={base}/favicon.ico\r\n"
+        name, media = "The Tanning Co Staff.url", "application/internet-shortcut"
+    elif kind == "mac":
+        body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                f'<plist version="1.0"><dict><key>URL</key><string>{link}</string></dict></plist>\n')
+        name, media = "The Tanning Co Staff.webloc", "application/x-apple-plist"
+    else:
+        raise HTTPException(404, "Unknown shortcut type")
+    return Response(body, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/shortcut-link")
+def shortcut_link(request: Request):
+    return {"url": site_url(request) + "/login"}
 
 
 @app.get("/healthz")

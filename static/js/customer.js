@@ -103,6 +103,11 @@
     var me = await res.json();
     $('accName').textContent = 'Hi ' + me.name.split(' ')[0] + '!';
     $('accMinutes').textContent = me.remaining_minutes || 0;
+    var owedNote = $('accOwed');
+    if (owedNote) {
+      owedNote.textContent = (me.remaining_minutes || 0) < 0 ? 'You owe ' + (-me.remaining_minutes) + ' minutes – they come off your next purchase.' : '';
+      owedNote.classList.toggle('hidden', (me.remaining_minutes || 0) >= 0);
+    }
     $('accVisits').textContent = me.visits || 0;
     var note = $('accExpiryNote');
     if (me.next_expiry_on) {
