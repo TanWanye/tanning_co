@@ -14,13 +14,16 @@ Security model
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, PlainTextResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 from contextlib import contextmanager
 from datetime import datetime, timedelta, date, timezone
+import base64
 import hashlib
 import html
 import io
+import json
+import logging
 import os
 import re
 import secrets
@@ -28,6 +31,8 @@ import smtplib
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.application import MIMEApplication
@@ -232,6 +237,23 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )''')
         c.execute("CREATE INDEX IF NOT EXISTS idx_package_uses ON package_uses (customer_id, used_on)")
+        # Wages: one timesheet per salon per week, read from a photo of the hours sheet
+        c.execute('''CREATE TABLE IF NOT EXISTS timesheets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shop TEXT NOT NULL, week_start TEXT NOT NULL,
+            photo TEXT, rate REAL, status TEXT DEFAULT 'draft',
+            read_by_ai INTEGER DEFAULT 0, ai_notes TEXT,
+            created_by TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            approved_by TEXT, approved_at TEXT,
+            UNIQUE (shop, week_start)
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS timesheet_lines (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timesheet_id INTEGER NOT NULL,
+            staff_name TEXT NOT NULL, day INTEGER NOT NULL, hours REAL NOT NULL,
+            times TEXT, unsure INTEGER DEFAULT 0, note TEXT
+        )''')
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ts_lines ON timesheet_lines (timesheet_id)")
         # Lines entered from an offline log (so the same line can never be entered twice)
         c.execute('''CREATE TABLE IF NOT EXISTS offline_entries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -647,7 +669,7 @@ PUBLIC_PATHS = {
 }
 PUBLIC_PREFIXES = ("/static/",)
 ADMIN_PREFIXES = ("/api/email/", "/api/sms/", "/api/import/", "/api/export/", "/api/staff", "/api/audit", "/api/offers",
-                  "/api/backups")
+                  "/api/backups", "/api/wages")
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 SECURITY_HEADERS = {
@@ -1641,6 +1663,9 @@ BACKUP_SHEETS = [
     ("Package use", """SELECT u.used_on, c.customer_number, c.name, u.minutes, u.room_name, u.created_at
                        FROM package_uses u LEFT JOIN customers c ON c.id = u.customer_id ORDER BY u.id"""),
     ("Waiting list", "SELECT id, created_at, customer_name, customer_id, room_id, shop FROM waitlist ORDER BY id"),
+    ("Wages", """SELECT t.week_start, t.shop, l.staff_name, l.day, l.hours, l.times, t.rate, ROUND(l.hours * t.rate, 2) AS pay,
+                        t.status, t.approved_by
+                 FROM timesheet_lines l JOIN timesheets t ON t.id = l.timesheet_id ORDER BY t.week_start, t.shop, l.id"""),
     ("Products", "SELECT code, name, price, category, minutes, active, note FROM products ORDER BY sort"),
     ("Staff", "SELECT username, display_name, role, active, created_at, last_login_at FROM staff_users ORDER BY id"),
     ("Activity log", "SELECT at, username, action, detail, ip FROM audit_log ORDER BY id DESC LIMIT 20000"),
@@ -2405,6 +2430,345 @@ def offline_entered():
 @app.get("/print/offline-log")
 def print_offline_log():
     return FileResponse(os.path.join(FRONTEND_DIR, "print-log.html"))
+
+
+# ---------------------------------------------------------------------------
+# Wages: photo of each salon's hours sheet -> hours per person per day -> pay (managers only)
+# ---------------------------------------------------------------------------
+log = logging.getLogger("tanning")
+DEFAULT_PAY_RATE = 12.71
+WAGE_DIR = os.environ.get("WAGE_DIR", os.path.join(os.path.dirname(DB_PATH) or ".", "wages"))
+ANTHROPIC_API_URL = os.environ.get("ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages")
+WAGES_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def pay_rate() -> float:
+    try:
+        return float(get_setting("pay_rate", str(DEFAULT_PAY_RATE)))
+    except ValueError:
+        return DEFAULT_PAY_RATE
+
+
+def week_monday(text: str) -> date:
+    try:
+        d = date.fromisoformat(text)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose the week")
+    return d - timedelta(days=d.weekday())
+
+
+AI_PROMPT = """This is a photo of the staff hours sheet for one salon of The Tanning Co. for the week starting {week}.
+For every member of staff on the sheet, read the hours they worked on each day, exactly as the sheet shows.
+- If hours are written (e.g. 7, 5.5, 7hrs), use them.
+- If only times are written (e.g. 9-4, 4-8, 9am-7pm, 10-3), work out the hours from the times (9-4 = 7, 4-8 = 4).
+- If someone worked two shifts on the same day, add them together and put both times in "times" (e.g. "9-4, 4-8").
+- If the sheet is a rota with shift columns and just a name in a shift, use that shift's times from the sheet.
+- Ignore crossed-out entries. Don't invent names you can't read: write what you can see and mark it unsure.
+- Use the daily figures; if the sheet also has a total that doesn't match, say so in "notes".
+
+Reply with JSON only, no other text, in exactly this form:
+{{"staff": [{{"name": "Name as written", "days": [{{"day": "mon", "hours": 7, "times": "9-4", "unsure": false, "note": ""}}]}}],
+  "notes": "anything the manager should check"}}
+Days: mon, tue, wed, thu, fri, sat, sun. Leave out days a person didn't work.
+Set "unsure": true (with a short note) for anything hard to read."""
+
+
+def ai_read_rota(image: bytes, media_type: str, week: date):
+    """Ask Claude to read the hours-sheet photo. Returns (lines, notes) or raises HTTPException."""
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(400, "Automatic reading isn't set up yet - add ANTHROPIC_API_KEY in Render (see the Wages window)")
+    body = json.dumps({
+        "model": WAGES_MODEL, "max_tokens": 4000,
+        "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": base64.b64encode(image).decode()}},
+            {"type": "text", "text": AI_PROMPT.format(week=week.strftime("%A %d %B %Y"))},
+        ]}],
+    }).encode()
+    req = urllib.request.Request(ANTHROPIC_API_URL, data=body, method="POST", headers={
+        "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            reply = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read()).get("error", {}).get("message", "")
+        except Exception:
+            pass
+        log.warning("Hours sheet reading failed: %s %s", e.code, detail)
+        if e.code in (401, 403):
+            raise HTTPException(400, "The Anthropic API key was refused - check ANTHROPIC_API_KEY in Render")
+        if "credit" in detail.lower():
+            raise HTTPException(400, "The Anthropic account has no credit left - top it up at console.anthropic.com")
+        raise HTTPException(502, f"Couldn't read the photo just now ({e.code}) - try again, or type the hours in")
+    except Exception as e:
+        log.warning("Hours sheet reading failed: %s", e)
+        raise HTTPException(502, "Couldn't reach the photo reader - try again, or type the hours in")
+    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        data = json.loads(m.group(0)) if m else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise HTTPException(502, "The photo couldn't be read - try a clearer photo, or type the hours in")
+    lines = []
+    for person in (data.get("staff") or [])[:40]:
+        name = str(person.get("name") or "").strip()[:60]
+        if not name:
+            continue
+        for d in (person.get("days") or [])[:14]:
+            day = str(d.get("day") or "").lower()[:3]
+            if day not in DAY_KEYS:
+                continue
+            try:
+                hours = float(d.get("hours"))
+            except (TypeError, ValueError):
+                hours, d["unsure"] = 0.0, True
+            lines.append({"staff_name": name, "day": DAY_KEYS.index(day), "hours": round(max(0.0, min(hours, 16.0)), 2),
+                          "times": str(d.get("times") or "")[:40], "unsure": bool(d.get("unsure")),
+                          "note": str(d.get("note") or "")[:120]})
+    return lines, str(data.get("notes") or "")[:500]
+
+
+def timesheet_json(c, ts_id: int):
+    ts = c.execute("SELECT * FROM timesheets WHERE id = ?", (ts_id,)).fetchone()
+    if not ts:
+        raise HTTPException(404, "Timesheet not found")
+    lines = [dict(r) for r in c.execute("SELECT staff_name, day, hours, times, unsure, note FROM timesheet_lines WHERE timesheet_id = ? ORDER BY id", (ts_id,))]
+    rate = ts["rate"] or pay_rate()
+    people = {}
+    for ln in lines:
+        p = people.setdefault(ln["staff_name"], {"name": ln["staff_name"], "hours": 0.0})
+        p["hours"] += ln["hours"]
+    for p in people.values():
+        p["hours"] = round(p["hours"], 2)
+        p["pay"] = round(p["hours"] * rate, 2)
+    d = dict(ts)
+    d.update({"lines": lines, "people": list(people.values()), "rate": rate,
+              "total_hours": round(sum(p["hours"] for p in people.values()), 2),
+              "total_pay": round(sum(p["pay"] for p in people.values()), 2),
+              "has_photo": bool(ts["photo"])})
+    return d
+
+
+@app.get("/api/wages")
+def wages_week(week: str):
+    monday = week_monday(week)
+    with db() as conn:
+        c = conn.cursor()
+        sheets = [timesheet_json(c, r["id"]) for r in
+                  c.execute("SELECT id FROM timesheets WHERE week_start = ? ORDER BY shop", (monday.isoformat(),)).fetchall()]
+    combined = {}
+    for ts in sheets:
+        for p in ts["people"]:
+            row = combined.setdefault(p["name"].strip().lower(), {"name": p["name"], "hours": 0.0, "pay": 0.0, "shops": []})
+            row["hours"] = round(row["hours"] + p["hours"], 2)
+            row["pay"] = round(row["pay"] + p["pay"], 2)
+            row["shops"].append(ts["shop"])
+    return {"week_start": monday.isoformat(), "rate": pay_rate(), "shops": SHOPS, "days": DAY_NAMES,
+            "ai_ready": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
+            "timesheets": sheets, "people": sorted(combined.values(), key=lambda r: r["name"].lower()),
+            "total_hours": round(sum(r["hours"] for r in combined.values()), 2),
+            "total_pay": round(sum(r["pay"] for r in combined.values()), 2)}
+
+
+@app.post("/api/wages/upload")
+async def wages_upload(request: Request, shop: str, week: str, photo: UploadFile = File(...), read: str = "1"):
+    if shop not in SHOPS:
+        raise HTTPException(400, "Choose the salon")
+    monday = week_monday(week)
+    data = await photo.read() if photo else b""
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "Upload a photo under 8 MB")
+    kind = ("image/jpeg", "jpg") if data.startswith(b"\xff\xd8\xff") else ("image/png", "png") if data.startswith(b"\x89PNG") else None
+    if not kind:
+        raise HTTPException(400, "Upload a photo (JPG or PNG)")
+    with db() as conn:
+        old = conn.execute("SELECT status FROM timesheets WHERE shop = ? AND week_start = ?", (shop, monday.isoformat())).fetchone()
+    if old and old["status"] == "approved":
+        raise HTTPException(400, f"{shop}'s wages for that week are approved - unlock them first to replace the photo")
+    lines, notes, by_ai = [], "", 0
+    if read == "1":
+        lines, notes = ai_read_rota(data, kind[0], monday)
+        by_ai = 1
+    os.makedirs(WAGE_DIR, exist_ok=True)
+    fname = f"{monday.isoformat()}_{shop.lower()}_{secrets.token_hex(4)}.{kind[1]}"
+    with open(os.path.join(WAGE_DIR, fname), "wb") as f:
+        f.write(data)
+    with db() as conn:
+        c = conn.cursor()
+        old = c.execute("SELECT id, photo FROM timesheets WHERE shop = ? AND week_start = ?", (shop, monday.isoformat())).fetchone()
+        if old:
+            c.execute("DELETE FROM timesheet_lines WHERE timesheet_id = ?", (old["id"],))
+            c.execute("UPDATE timesheets SET photo = ?, read_by_ai = ?, ai_notes = ?, rate = ?, created_by = ?, status = 'draft' WHERE id = ?",
+                      (fname, by_ai, notes, pay_rate(), staff_name(request), old["id"]))
+            ts_id = old["id"]
+            if old["photo"]:
+                try:
+                    os.remove(os.path.join(WAGE_DIR, os.path.basename(old["photo"])))
+                except OSError:
+                    pass
+        else:
+            c.execute("INSERT INTO timesheets (shop, week_start, photo, rate, read_by_ai, ai_notes, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (shop, monday.isoformat(), fname, pay_rate(), by_ai, notes, staff_name(request)))
+            ts_id = c.lastrowid
+        for ln in lines:
+            c.execute("INSERT INTO timesheet_lines (timesheet_id, staff_name, day, hours, times, unsure, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (ts_id, ln["staff_name"], ln["day"], ln["hours"], ln["times"], int(ln["unsure"]), ln["note"]))
+        result = timesheet_json(c, ts_id)
+    audit(request, "wages_photo_uploaded", f"{shop} week of {monday.isoformat()}" + (f", read {len(lines)} day entries" if by_ai else ""))
+    return result
+
+
+class TimesheetLine(BaseModel):
+    staff_name: str = Field(..., min_length=1, max_length=60)
+    day: int = Field(..., ge=0, le=6)
+    hours: float = Field(..., ge=0, le=16)
+    times: Optional[str] = ""
+    unsure: bool = False
+    note: Optional[str] = ""
+
+
+class TimesheetSave(BaseModel):
+    lines: List[TimesheetLine] = []
+    status: Optional[str] = None     # "approved" to approve, "draft" to unlock
+
+
+@app.put("/api/wages/{ts_id}")
+def wages_save(ts_id: int, data: TimesheetSave, request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        ts = c.execute("SELECT * FROM timesheets WHERE id = ?", (ts_id,)).fetchone()
+        if not ts:
+            raise HTTPException(404, "Timesheet not found")
+        if data.status == "draft":
+            c.execute("UPDATE timesheets SET status = 'draft', approved_by = NULL, approved_at = NULL WHERE id = ?", (ts_id,))
+        else:
+            if ts["status"] == "approved":
+                raise HTTPException(400, "These wages are approved - unlock them first to change them")
+            c.execute("DELETE FROM timesheet_lines WHERE timesheet_id = ?", (ts_id,))
+            for ln in data.lines:
+                if ln.hours > 0 and ln.staff_name.strip():
+                    c.execute("INSERT INTO timesheet_lines (timesheet_id, staff_name, day, hours, times, unsure, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (ts_id, ln.staff_name.strip(), ln.day, round(ln.hours, 2), (ln.times or "")[:40], int(ln.unsure), (ln.note or "")[:120]))
+            if data.status == "approved":
+                c.execute("UPDATE timesheets SET status = 'approved', approved_by = ?, approved_at = ?, rate = ? WHERE id = ?",
+                          (staff_name(request), now_str(), ts["rate"] or pay_rate(), ts_id))
+        result = timesheet_json(c, ts_id)
+    audit(request, "wages_" + (data.status or "saved"), f"{ts['shop']} week of {ts['week_start']}: {result['total_hours']} h £{result['total_pay']:.2f}")
+    return result
+
+
+@app.post("/api/wages/new")
+def wages_new(shop: str, week: str, request: Request):
+    """A blank timesheet to type into (no photo)."""
+    if shop not in SHOPS:
+        raise HTTPException(400, "Choose the salon")
+    monday = week_monday(week)
+    with db() as conn:
+        c = conn.cursor()
+        old = c.execute("SELECT id FROM timesheets WHERE shop = ? AND week_start = ?", (shop, monday.isoformat())).fetchone()
+        if old:
+            return timesheet_json(c, old["id"])
+        c.execute("INSERT INTO timesheets (shop, week_start, rate, created_by) VALUES (?, ?, ?, ?)",
+                  (shop, monday.isoformat(), pay_rate(), staff_name(request)))
+        return timesheet_json(c, c.lastrowid)
+
+
+@app.get("/api/wages/{ts_id}/photo")
+def wages_photo(ts_id: int):
+    with db() as conn:
+        ts = conn.execute("SELECT photo FROM timesheets WHERE id = ?", (ts_id,)).fetchone()
+    if not ts or not ts["photo"]:
+        raise HTTPException(404, "No photo")
+    path = os.path.join(WAGE_DIR, os.path.basename(ts["photo"]))
+    if not os.path.exists(path):
+        raise HTTPException(404, "Photo file missing")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store"})
+
+
+@app.delete("/api/wages/{ts_id}")
+def wages_delete(ts_id: int, request: Request):
+    with db() as conn:
+        ts = conn.execute("SELECT * FROM timesheets WHERE id = ?", (ts_id,)).fetchone()
+        if not ts:
+            raise HTTPException(404, "Timesheet not found")
+        if ts["status"] == "approved":
+            raise HTTPException(400, "Unlock the approved wages before deleting them")
+        conn.execute("DELETE FROM timesheet_lines WHERE timesheet_id = ?", (ts_id,))
+        conn.execute("DELETE FROM timesheets WHERE id = ?", (ts_id,))
+    if ts["photo"]:
+        try:
+            os.remove(os.path.join(WAGE_DIR, os.path.basename(ts["photo"])))
+        except OSError:
+            pass
+    audit(request, "wages_deleted", f"{ts['shop']} week of {ts['week_start']}")
+    return {"ok": True}
+
+
+class PayRate(BaseModel):
+    rate: float = Field(..., gt=0, le=100)
+
+
+@app.put("/api/wages-rate/set")
+def wages_rate(data: PayRate, request: Request):
+    if request.state.user["role"] != "admin":
+        raise HTTPException(403, "Managers only")
+    set_setting("pay_rate", f"{data.rate:.2f}")
+    with db() as conn:   # timesheets not yet approved use the new rate; approved ones keep theirs
+        conn.execute("UPDATE timesheets SET rate = ? WHERE status != 'approved'", (round(data.rate, 2),))
+    audit(request, "pay_rate_changed", f"£{data.rate:.2f} an hour")
+    return {"rate": round(data.rate, 2)}
+
+
+@app.get("/api/wages/export/week")
+def wages_export(week: str, request: Request):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    w = wages_week(week)
+    head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="2B211A")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Pay summary"
+    ws.append([f"Wages - week starting {date.fromisoformat(w['week_start']).strftime('%d/%m/%Y')}"])
+    ws["A1"].font = Font(bold=True, size=14)
+    ws.append(["Name", "Salon(s)", "Hours", "Gross pay £"])
+    for cell in ws[2]:
+        cell.font, cell.fill = head_font, head_fill
+    for r in w["people"]:
+        ws.append([r["name"], ", ".join(sorted(set(r["shops"]))), r["hours"], r["pay"]])
+    ws.append(["Total", "", w["total_hours"], w["total_pay"]])
+    for cell in ws[ws.max_row]:
+        cell.font = Font(bold=True)
+    ws.append([])
+    ws.append([f"Gross pay before tax and NI. Rate £{w['rate']:.2f} an hour (approved timesheets keep the rate they were approved at)."])
+    for col, width in zip("ABCD", (26, 20, 10, 14)):
+        ws.column_dimensions[col].width = width
+    for ts in w["timesheets"]:
+        sh = wb.create_sheet(ts["shop"])
+        sh.append([f"{ts['shop']} - week starting {date.fromisoformat(ts['week_start']).strftime('%d/%m/%Y')} - "
+                   + (f"approved by {ts['approved_by']}" if ts["status"] == "approved" else "NOT APPROVED YET")])
+        sh["A1"].font = Font(bold=True, size=12)
+        sh.append(["Name"] + DAY_NAMES + ["Hours", "Rate £", "Pay £"])
+        for cell in sh[2]:
+            cell.font, cell.fill = head_font, head_fill
+        grid = {}
+        for ln in ts["lines"]:
+            row = grid.setdefault(ln["staff_name"], [0.0] * 7)
+            row[ln["day"]] += ln["hours"]
+        for p in ts["people"]:
+            sh.append([p["name"]] + [h or None for h in grid.get(p["name"], [0] * 7)] + [p["hours"], ts["rate"], p["pay"]])
+        sh.append(["Total"] + [None] * 7 + [ts["total_hours"], None, ts["total_pay"]])
+        sh.column_dimensions["A"].width = 24
+    out = io.BytesIO()
+    wb.save(out)
+    audit(request, "wages_exported", f"week of {w['week_start']}")
+    return Response(out.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="Wages week of {w["week_start"]}.xlsx"'})
 
 
 def backup_email_due():

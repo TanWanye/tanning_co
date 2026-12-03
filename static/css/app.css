@@ -333,3 +333,24 @@ table.data th { color: var(--muted); font-weight: 600; font-size: .78rem; text-t
 .offline-manual { border-top: 1px solid var(--border); padding-top: 12px; }
 .tag.muted { color: var(--muted); }
 .alert.ok-alert { background: rgba(52, 211, 153, .1); border: 1px solid rgba(52, 211, 153, .4); color: var(--free); }
+
+/* ---------- Wages ---------- */
+.week-nav { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.wage-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.wage-card h3 { display: flex; align-items: center; justify-content: space-between; margin: 0 0 6px; }
+.wage-sum { margin: 6px 0 10px; }
+.file-btn { position: relative; overflow: hidden; cursor: pointer; }
+.file-btn input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.wage-edit { display: grid; grid-template-columns: minmax(220px, 34%) 1fr; gap: 16px; align-items: start; }
+.wage-photo { width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; margin-bottom: 4px; }
+.wage-grid input[type=number] { width: 4.2em; padding: 6px 4px; text-align: center; }
+.wage-grid input[type=text] { min-width: 9em; padding: 6px 8px; }
+.wage-grid input.unsure { border-color: var(--warn, #f4a261); background: rgba(244, 162, 97, .15); }
+.wage-grid .times { font-size: .7rem; color: var(--muted); margin-top: 2px; white-space: nowrap; }
+.wage-grid td, .wage-grid th { padding: 4px; }
+.data .num { text-align: right; }
+.total-row td { font-weight: 700; border-top: 2px solid var(--border); }
+.spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--border); border-top-color: var(--brand); animation: spin 1s linear infinite; margin: 16px auto; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 900px) { .wage-edit { grid-template-columns: 1fr; } }
+.modal.wide:has(.wage-edit) { max-width: 1260px; }

@@ -92,6 +92,24 @@ recommended for that skin type.
   "Show lines already entered" lists them, and each batch is in the Activity log.
 * Lines older than 60 days can't be entered this way.
 
+## Wages (managers only)
+
+**More → Wages.** Pick the week (Monday–Sunday), then for each salon **Upload photo** of that week's hours sheet.
+* The photo is read automatically by Claude (Anthropic's AI): each person's hours for each day, exactly as written
+  on the sheet (times like 9-4 are turned into hours; two shifts on one day are added together).
+* The photo shows beside a grid of names × days. Anything hard to read is highlighted, and any notes (e.g. a total
+  on the sheet that doesn't match) are shown at the top. Check and correct, then **Approve** – approved weeks are
+  locked (Unlock to change them).
+* Pay = hours × the pay rate (**£12.71**, change it with "Change"; approved weeks keep the rate they were approved at).
+  Someone who works at both salons is added together by name. **Download Excel** gives a pay summary plus each
+  salon's grid. Figures are gross pay, before tax and NI.
+* No photo, or reading not set up? **Type hours in** gives an empty grid.
+* Photos are kept on the disk (`/data/wages`) and wages are in the daily backup's **Wages** sheet.
+
+**Switching on automatic reading:** create an API key at console.anthropic.com (add a little credit under
+Billing), then in Render → Environment add `ANTHROPIC_API_KEY` = the key and save. Optional: `ANTHROPIC_MODEL`
+to choose the model (default `claude-sonnet-5-5`). The photo is sent to Anthropic only to be read.
+
 ## Desktop shortcut and sharing the link
 
 **More → Desktop shortcut & link** (everyone signed in):
@@ -123,7 +141,9 @@ recommended for that skin type.
   there's a "next free bed" option. A customer can also be added from their profile. The minutes (and
   package or minutes) are chosen when they join the list. When their bed is free the bed shows
   **Start {name}** – one press starts the timer and takes the minutes. Starting removes them from the list.
-* **No cleaning step**: when a session is finished the bed is free straight away.
+* **Finish and clean**: while a session runs, **Finish** ends it early (e.g. a mistake). When the time is up the bed
+  shows **Clean bed** and a **Cleaned – bed ready** button; pressing it frees the bed (and offers it to whoever is
+  waiting next).
 
 ## Going into minus (up to 30 minutes)
 

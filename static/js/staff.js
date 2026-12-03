@@ -151,9 +151,8 @@
       var start = utc(r.started_at);
       var end = start ? start.getTime() + (r.remaining_minutes || 0) * 60000 : Date.now();
       body = '<div class="bed-who" title="' + esc(r.customer_name) + '">' + esc(r.customer_name || 'Customer') + '</div>' +
-        '<div class="countdown" data-end="' + end + '">--:--</div>';
-      actions = '<button class="btn btn-sm" data-action="finish" data-room="' + r.id + '">Finish</button>' +
-        '<button class="btn btn-sm btn-ghost" data-action="waitlist" data-room="' + r.id + '">Waiting list</button>';
+        '<div class="countdown" data-end="' + end + '" data-room="' + r.id + '">--:--</div>';
+      actions = occupiedActions(r.id, end <= Date.now());
     } else {
       var next = nextWaiting(r);
       if (next) {
@@ -171,6 +170,13 @@
       '<span class="pill ' + esc(r.status) + '">' + esc(label) + '</span></div>' +
       body + (waiting ? '<div class="waiting-badge">' + waiting + ' waiting</div>' : '') +
       '<div class="bed-actions">' + actions + '</div></div>';
+  }
+
+  // While the timer runs: Finish (to end early or fix a mistake). When the time is up the bed needs cleaning.
+  function occupiedActions(roomId, timeUp) {
+    return (timeUp ? '<button class="btn btn-sm" data-action="clean" data-room="' + roomId + '">Cleaned – bed ready</button>'
+                   : '<button class="btn btn-sm" data-action="finish" data-room="' + roomId + '">Finish</button>') +
+      '<button class="btn btn-sm btn-ghost" data-action="waitlist" data-room="' + roomId + '">Waiting list</button>';
   }
 
   function firstName(n) { return String(n || '').trim().split(/\s+/)[0]; }
@@ -193,8 +199,11 @@
       var pill = bed.querySelector('.pill');
       if (left <= 0) {
         el.textContent = 'Time up';
-        bed.classList.add('timeup');
-        pill.className = 'pill timeup'; pill.textContent = 'Time up';
+        if (!bed.classList.contains('timeup')) {
+          bed.classList.add('timeup');
+          pill.className = 'pill timeup'; pill.textContent = 'Clean bed';
+          bed.querySelector('.bed-actions').innerHTML = occupiedActions(el.dataset.room, true);
+        }
       } else {
         var m = Math.floor(left / 60), s = left % 60;
         el.textContent = m + ':' + (s < 10 ? '0' : '') + s;
@@ -772,6 +781,203 @@
   }
 
   // ------------------------------------------------------------------ click actions
+  // ------------------------------------------------------------------ wages (managers only)
+  var DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+  function mondayOf(d) {
+    var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+    return x;
+  }
+  function weekLabel(iso) {
+    var p = iso.split('-'), d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+    var end = new Date(d); end.setDate(end.getDate() + 6);
+    var f = function (x) { return x.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); };
+    return f(d) + ' – ' + f(end) + ' ' + end.getFullYear();
+  }
+  function shiftWeek(iso, n) {
+    var p = iso.split('-'), d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + n * 7);
+    return isoDate(d);
+  }
+  function hrs(n) { return (Math.round(n * 100) / 100).toString(); }
+
+  // Shrink a phone photo before uploading (keeps it readable, well under the size limit)
+  function shrinkPhoto(file) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onerror = function () { reject(new Error('That photo couldn\'t be opened')); };
+      fr.onload = function () {
+        var img = new Image();
+        img.onerror = function () { reject(new Error('That photo type can\'t be read here – use a JPG or PNG photo')); };
+        img.onload = function () {
+          var max = 2400, w = img.naturalWidth, h = img.naturalHeight, k = Math.min(1, max / Math.max(w, h));
+          var cv = document.createElement('canvas');
+          cv.width = Math.round(w * k); cv.height = Math.round(h * k);
+          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+          cv.toBlob(function (b) { b ? resolve(b) : reject(new Error('Couldn\'t prepare the photo')); }, 'image/jpeg', 0.88);
+        };
+        img.src = fr.result;
+      };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  async function openWages(week) {
+    if (!week) { var lw = mondayOf(new Date()); lw.setDate(lw.getDate() - 7); week = isoDate(lw); }
+    var w;
+    try { w = await api('/api/wages?week=' + week); } catch (e) { fail(e); return; }
+    state.wages = w;
+    closeAllModals();
+    var setup = w.ai_ready ? '' :
+      '<div class="alert warn mb"><b>Automatic reading isn\'t switched on yet.</b> In Render, add the setting <code>ANTHROPIC_API_KEY</code> ' +
+      '(a key from console.anthropic.com, with some credit). Until then you can upload the photo and type the hours in beside it.</div>';
+    var cards = w.shops.map(function (shop) {
+      var ts = w.timesheets.find(function (t) { return t.shop === shop; });
+      var up = '<label class="btn btn-sm' + (ts ? ' btn-ghost' : '') + ' file-btn">' + (ts ? 'Replace photo' : 'Upload photo') +
+        '<input type="file" accept="image/*" data-wage-photo="' + esc(shop) + '"></label>';
+      if (!ts) {
+        return '<div class="panel wage-card"><h3>' + esc(shop) + '</h3><p class="muted small">No hours sheet for this week yet.</p>' +
+          '<div class="form-actions start">' + up + '<button class="btn btn-sm btn-ghost" data-action="wage-type" data-shop="' + esc(shop) + '">Type hours in</button></div></div>';
+      }
+      return '<div class="panel wage-card"><h3>' + esc(shop) + ' <span class="tag ' + (ts.status === 'approved' ? 'ok' : 'warn') + '">' +
+        (ts.status === 'approved' ? 'Approved' : 'Not approved') + '</span></h3>' +
+        '<div class="wage-sum"><b>' + hrs(ts.total_hours) + '</b> hours · <b>' + money(ts.total_pay) + '</b> · ' + ts.people.length + ' staff</div>' +
+        '<div class="form-actions start"><button class="btn btn-sm" data-action="wage-open" data-id="' + ts.id + '">Open</button>' +
+        (ts.status !== 'approved' ? up : '') + '</div></div>';
+    }).join('');
+    var people = w.people.length ?
+      '<table class="data"><thead><tr><th>Name</th><th>Salon</th><th class="num">Hours</th><th class="num">Gross pay</th></tr></thead><tbody>' +
+      w.people.map(function (p) {
+        return '<tr><td>' + esc(p.name) + '</td><td class="muted">' + esc(p.shops.filter(function (v, i, a) { return a.indexOf(v) === i; }).join(', ')) + '</td>' +
+          '<td class="num">' + hrs(p.hours) + '</td><td class="num">' + money(p.pay) + '</td></tr>';
+      }).join('') +
+      '<tr class="total-row"><td>Total</td><td></td><td class="num">' + hrs(w.total_hours) + '</td><td class="num">' + money(w.total_pay) + '</td></tr></tbody></table>' +
+      '<p class="muted small mt">Gross pay before tax and NI. Someone who works at both salons is added together by name.</p>' +
+      '<div class="form-actions start"><a class="btn btn-sm" href="/api/wages/export/week?week=' + w.week_start + '" download>Download Excel</a></div>'
+      : '<div class="empty">No hours for this week yet.</div>';
+    openModal('Wages',
+      '<div class="week-nav"><button class="btn btn-sm btn-ghost" data-action="wage-week" data-week="' + shiftWeek(w.week_start, -1) + '">‹ Previous</button>' +
+      '<b>Week ' + esc(weekLabel(w.week_start)) + '</b>' +
+      '<button class="btn btn-sm btn-ghost" data-action="wage-week" data-week="' + shiftWeek(w.week_start, 1) + '">Next ›</button></div>' +
+      '<p class="muted mb">Pay rate <b>' + money(w.rate) + ' an hour</b> <button type="button" class="link-btn small" data-action="wage-rate">Change</button></p>' +
+      setup + '<div class="wage-cards">' + cards + '</div>' +
+      '<div class="section-label mt">This week\'s pay</div>' + people, { wide: true, noFocus: true });
+  }
+
+  async function uploadWagePhoto(shop, file, read) {
+    var blob;
+    try { blob = await shrinkPhoto(file); } catch (e) { fail(e); return; }
+    state.wagePending = { shop: shop, blob: blob };
+    var busy = openModal('Reading the photo', '<p class="muted">' + (read ? 'Reading ' + esc(shop) + '\'s hours sheet… this can take up to a minute.' : 'Uploading…') + '</p><div class="spinner"></div>', { noFocus: true });
+    try {
+      var fd = new FormData();
+      fd.append('photo', blob, 'hours.jpg');
+      var ts = await api('/api/wages/upload?shop=' + encodeURIComponent(shop) + '&week=' + state.wages.week_start + '&read=' + (read ? '1' : '0'), { form: fd });
+      busy.remove();
+      openTimesheet(ts);
+    } catch (e) {
+      busy.remove();
+      openModal('Couldn\'t read the photo', '<p>' + esc(e.message) + '</p><div class="form-actions">' +
+        '<button class="btn btn-ghost" data-action="close-modal">Cancel</button>' +
+        '<button class="btn" data-action="wage-upload-plain">Upload it and type the hours in</button></div>', { noFocus: true });
+    }
+  }
+
+  function timesheetRows(ts) {
+    var grid = {}, names = [];
+    ts.lines.forEach(function (l) {
+      if (!grid[l.staff_name]) { grid[l.staff_name] = {}; names.push(l.staff_name); }
+      var cell = grid[l.staff_name][l.day] || { hours: 0, times: [], unsure: false, notes: [] };
+      cell.hours += l.hours; if (l.times) cell.times.push(l.times);
+      cell.unsure = cell.unsure || !!l.unsure; if (l.note) cell.notes.push(l.note);
+      grid[l.staff_name][l.day] = cell;
+    });
+    return names.map(function (n) { return { name: n, days: grid[n] }; });
+  }
+
+  function timesheetRowHtml(row, locked) {
+    var dis = locked ? ' disabled' : '';
+    return '<tr data-wage-row><td><input type="text" data-wage-name value="' + esc(row.name) + '" placeholder="Name" maxlength="60"' + dis + '></td>' +
+      DAYS.map(function (d, i) {
+        var c = (row.days || {})[i];
+        var tip = c ? [c.times.join(', '), c.notes.join('; ')].filter(Boolean).join(' – ') : '';
+        return '<td><input type="number" min="0" max="16" step="0.25" inputmode="decimal" data-wage-day="' + i + '" value="' + (c && c.hours ? hrs(c.hours) : '') + '"' +
+          (c && c.unsure ? ' class="unsure"' : '') + (tip ? ' title="' + esc(tip) + '" data-times="' + esc(c.times.join(', ')) + '"' : '') + dis + '>' +
+          (c && c.times.length ? '<div class="times">' + esc(c.times.join(', ')) + '</div>' : '') + '</td>';
+      }).join('') +
+      '<td class="num" data-wage-hours></td><td class="num" data-wage-pay></td>' +
+      '<td>' + (locked ? '' : '<button type="button" class="link-btn" data-action="wage-del-row" aria-label="Remove">×</button>') + '</td></tr>';
+  }
+
+  function openTimesheet(ts) {
+    state.timesheet = ts;
+    var locked = ts.status === 'approved';
+    var rows = timesheetRows(ts);
+    var unsure = ts.lines.filter(function (l) { return l.unsure; }).length;
+    var photo = ts.has_photo ? '<a href="/api/wages/' + ts.id + '/photo" target="_blank" rel="noopener" title="Open full size">' +
+      '<img class="wage-photo" src="/api/wages/' + ts.id + '/photo?v=' + encodeURIComponent(ts.photo || '') + '" alt="Hours sheet photo"></a>' +
+      '<div class="muted small">Click the photo to open it full size.</div>' : '<div class="empty">No photo</div>';
+    openModal(ts.shop + ' – week ' + weekLabel(ts.week_start),
+      (locked ? '<div class="alert ok-alert mb">Approved by ' + esc(ts.approved_by || '') + '. Unlock to make changes.</div>' :
+        (ts.read_by_ai ? '<div class="alert warn mb">Read from the photo – check every line against the sheet before approving.' +
+          (unsure ? ' <b>' + unsure + ' entr' + (unsure === 1 ? 'y' : 'ies') + ' were hard to read</b> (highlighted).' : '') +
+          (ts.ai_notes ? '<div class="small mt">' + esc(ts.ai_notes) + '</div>' : '') + '</div>' : '')) +
+      '<div class="wage-edit"><div class="wage-photo-box">' + photo + '</div><div class="wage-grid-box">' +
+      '<div class="scroll"><table class="data wage-grid"><thead><tr><th>Name</th>' + DAYS.map(function (d) { return '<th>' + d + '</th>'; }).join('') +
+      '<th class="num">Hours</th><th class="num">Pay</th><th></th></tr></thead><tbody data-wage-body>' +
+      (rows.length ? rows : [{ name: '', days: {} }]).map(function (r) { return timesheetRowHtml(r, locked); }).join('') +
+      '</tbody><tfoot><tr class="total-row"><td>Total</td>' + DAYS.map(function (d, i) { return '<td class="num" data-wage-daytotal="' + i + '"></td>'; }).join('') +
+      '<td class="num" data-wage-total-hours></td><td class="num" data-wage-total-pay></td><td></td></tr></tfoot></table></div>' +
+      (locked ? '' : '<button type="button" class="btn btn-sm btn-ghost mt" data-action="wage-add-row">+ Add person</button>') +
+      '<p class="muted small mt">Hours for each day as written on the sheet (e.g. 7, 5.5). Rate ' + money(ts.rate) + ' an hour. Gross pay before tax and NI.</p>' +
+      '</div></div>' +
+      '<div class="form-actions">' +
+      (locked ? '<button class="btn btn-ghost" data-action="wage-unlock">Unlock</button>' :
+        '<button class="btn btn-danger btn-ghost" data-action="wage-delete">Delete</button>' +
+        '<button class="btn btn-ghost" data-action="wage-save">Save</button>' +
+        '<button class="btn" data-action="wage-approve">Approve</button>') + '</div>',
+      { wide: true, noFocus: true });
+    recalcTimesheet();
+  }
+
+  function readTimesheet() {
+    var lines = [], m = topModal();
+    m.querySelectorAll('[data-wage-row]').forEach(function (tr) {
+      var name = tr.querySelector('[data-wage-name]').value.trim();
+      tr.querySelectorAll('[data-wage-day]').forEach(function (inp) {
+        var h = Number(inp.value);
+        if (name && h > 0) lines.push({ staff_name: name, day: Number(inp.dataset.wageDay), hours: h, times: inp.dataset.times || '', unsure: false });
+      });
+    });
+    return lines;
+  }
+
+  function recalcTimesheet() {
+    var m = topModal(), ts = state.timesheet;
+    if (!m || !m.querySelector('[data-wage-body]')) return;
+    var dayTot = [0, 0, 0, 0, 0, 0, 0], tot = 0;
+    m.querySelectorAll('[data-wage-row]').forEach(function (tr) {
+      var t = 0;
+      tr.querySelectorAll('[data-wage-day]').forEach(function (inp) { var h = Number(inp.value) || 0; t += h; dayTot[Number(inp.dataset.wageDay)] += h; });
+      tot += t;
+      tr.querySelector('[data-wage-hours]').textContent = t ? hrs(t) : '';
+      tr.querySelector('[data-wage-pay]').textContent = t ? money(Math.round(t * ts.rate * 100) / 100) : '';
+    });
+    dayTot.forEach(function (v, i) { m.querySelector('[data-wage-daytotal="' + i + '"]').textContent = v ? hrs(v) : ''; });
+    m.querySelector('[data-wage-total-hours]').textContent = hrs(tot);
+    m.querySelector('[data-wage-total-pay]').textContent = money(Math.round(tot * ts.rate * 100) / 100);
+  }
+
+  async function saveTimesheet(status) {
+    var ts = state.timesheet;
+    var names = {};
+    var dup = false;
+    topModal().querySelectorAll('[data-wage-name]').forEach(function (i) { var k = i.value.trim().toLowerCase(); if (k) { if (names[k]) dup = true; names[k] = 1; } });
+    if (dup) { toast('The same name is on two rows – put their hours on one row', true); return null; }
+    var res = await api('/api/wages/' + ts.id, { method: 'PUT', body: { lines: readTimesheet(), status: status || null } });
+    return res;
+  }
+
   // ------------------------------------------------------------------ catch up after an outage
   var OFFLINE_STATUS = {
     ready: ['ok', 'Ready'], check: ['warn', 'Check'], problem: ['bad', 'Problem'],
@@ -1037,6 +1243,53 @@
     'existing-minutes': function () { openExistingMinutes(); },
     'shortcut': function () { openShortcut(); },
     'catch-up': function () { openCatchUp(); },
+    wages: function () { openWages(); },
+    'wage-week': function (el) { openWages(el.dataset.week); },
+    'wage-open': async function (el) {
+      var ts = state.wages.timesheets.find(function (t) { return t.id === Number(el.dataset.id); });
+      if (ts) openTimesheet(ts);
+    },
+    'wage-type': async function (el) {
+      try { openTimesheet(await api('/api/wages/new?shop=' + encodeURIComponent(el.dataset.shop) + '&week=' + state.wages.week_start, { method: 'POST' })); }
+      catch (e) { fail(e); }
+    },
+    'wage-upload-plain': async function () {
+      var p = state.wagePending; closeModal();
+      if (!p) return;
+      try {
+        var fd = new FormData(); fd.append('photo', p.blob, 'hours.jpg');
+        openTimesheet(await api('/api/wages/upload?shop=' + encodeURIComponent(p.shop) + '&week=' + state.wages.week_start + '&read=0', { form: fd }));
+      } catch (e) { fail(e); }
+    },
+    'wage-add-row': function () {
+      var body = topModal().querySelector('[data-wage-body]');
+      body.insertAdjacentHTML('beforeend', timesheetRowHtml({ name: '', days: {} }, false));
+      body.lastElementChild.querySelector('[data-wage-name]').focus();
+    },
+    'wage-del-row': function (el) { el.closest('tr').remove(); recalcTimesheet(); },
+    'wage-save': async function () {
+      try { var r = await saveTimesheet(); if (r) { toast('Saved'); state.timesheet = r; } } catch (e) { fail(e); }
+    },
+    'wage-approve': async function () {
+      var ts = state.timesheet;
+      if (!await confirmBox('Approve wages', 'Approve ' + esc(ts.shop) + '\'s hours for the week ' + esc(weekLabel(ts.week_start)) + '? They\'ll be locked at ' + money(ts.rate) + ' an hour.', 'Approve')) return;
+      try { var r = await saveTimesheet('approved'); if (r) { toast(ts.shop + ' wages approved'); openWages(ts.week_start); } } catch (e) { fail(e); }
+    },
+    'wage-unlock': async function () {
+      var ts = state.timesheet;
+      try { openTimesheet(await api('/api/wages/' + ts.id, { method: 'PUT', body: { lines: [], status: 'draft' } })); toast('Unlocked'); } catch (e) { fail(e); }
+    },
+    'wage-delete': async function () {
+      var ts = state.timesheet;
+      if (!await confirmBox('Delete hours sheet', 'Delete ' + esc(ts.shop) + '\'s hours and photo for this week?', 'Delete', true)) return;
+      try { await api('/api/wages/' + ts.id, { method: 'DELETE' }); toast('Deleted'); openWages(ts.week_start); } catch (e) { fail(e); }
+    },
+    'wage-rate': function () {
+      openModal('Pay rate', '<form data-form="wage-rate"><label class="field"><span>Pay per hour (£)</span>' +
+        '<input type="number" name="rate" min="1" max="100" step="0.01" value="' + state.wages.rate.toFixed(2) + '" required></label>' +
+        '<p class="muted small">Used for every week that isn\'t approved yet. Approved weeks keep the rate they were approved at.</p>' +
+        '<div class="form-actions"><button class="btn" type="submit">Save</button></div></form>');
+    },
     'offline-apply': async function (el) {
       var lines = [];
       document.querySelectorAll('[data-offline-tick]:checked').forEach(function (cb) {
@@ -1119,9 +1372,19 @@
     },
     finish: async function (el) {
       var r = state.rooms.find(function (x) { return x.id === Number(el.dataset.room); });
-      if (!await confirmBox('Finish session', 'Finish <b>' + esc(r ? r.customer_name : '') + '</b>\'s session on ' + esc(r ? r.name : 'this bed') + '? The bed will be free again.', 'Finish')) return;
-      try { await api('/api/rooms/' + el.dataset.room + '/finish', { method: 'POST' }); loadRooms(true); }
+      if (!await confirmBox('Finish early', 'End <b>' + esc(r ? r.customer_name : '') + '</b>\'s session on ' + esc(r ? r.name : 'this bed') +
+        ' before the time is up? The bed will be free again. Minutes already taken aren\'t given back.', 'Finish')) return;
+      try { await api('/api/rooms/' + el.dataset.room + '/finish', { method: 'POST' }); loadRooms(true); loadWaitlist(true); }
       catch (e) { fail(e); }
+    },
+    clean: async function (el) {
+      var r = state.rooms.find(function (x) { return x.id === Number(el.dataset.room); });
+      el.disabled = true;
+      try {
+        await api('/api/rooms/' + el.dataset.room + '/finish', { method: 'POST' });
+        toast(shortBed(r ? r.name : 'Bed') + ' is clean and ready');
+        loadRooms(true); loadWaitlist(true);
+      } catch (e) { el.disabled = false; fail(e); }
     },
     waitlist: function (el) { openWaitlist(Number(el.dataset.room)); },
     'waitlist-remove': async function (el) {
@@ -1270,6 +1533,11 @@
       var r = await api('/api/import/excel', { form: fd });
       f.querySelector('[data-result]').innerHTML = '<div class="alert warn">Imported <b>' + r.imported + '</b> · skipped <b>' + r.skipped + '</b> of ' + r.total_rows + ' rows</div>';
     },
+    'wage-rate': async function (f) {
+      await api('/api/wages-rate/set', { method: 'PUT', body: { rate: Number(f.rate.value) } });
+      toast('Pay rate saved');
+      openWages(state.wages.week_start);
+    },
     'offline-check': async function (f) {
       var fd = new FormData();
       fd.append('file', f.file.files[0]);
@@ -1344,6 +1612,11 @@
       var len = e.target.value.length;
       e.target.closest('form').querySelector('[data-sms-counter]').textContent = len + ' characters · ' + Math.max(1, Math.ceil(len / 153)) + ' text' + (len > 160 ? 's' : '') + ' each';
     }
+    if (e.target.matches('[data-wage-day]') || e.target.matches('[data-wage-name]')) {
+      if (e.target.matches('[data-wage-day]')) { e.target.classList.remove('unsure'); e.target.removeAttribute('data-times'); }
+      recalcTimesheet();
+      return;
+    }
     if (e.target.matches('[data-offline-cust]')) {
       var oq = e.target.value.trim(), of = e.target.closest('form');
       of.customer_id.value = '';
@@ -1379,6 +1652,12 @@
   });
 
   document.addEventListener('change', function (e) {
+    if (e.target.matches('[data-wage-photo]')) {
+      var file = e.target.files[0], shop = e.target.dataset.wagePhoto;
+      e.target.value = '';
+      if (file) uploadWagePhoto(shop, file, state.wages && state.wages.ai_ready);
+      return;
+    }
     if (e.target.matches('[data-offline-product]')) {
       var i = Number(e.target.dataset.offlineProduct), l = state.offlineLines[i];
       l.product_id = e.target.value ? Number(e.target.value) : null;
