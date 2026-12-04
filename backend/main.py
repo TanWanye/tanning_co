@@ -2477,7 +2477,9 @@ Set "unsure": true (with a short note) for anything hard to read."""
 
 def ai_read_rota(image: bytes, media_type: str, week: date):
     """Ask Claude to read the hours-sheet photo. Returns (lines, notes) or raises HTTPException."""
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip().strip("\"'").strip()
+    if key.upper().startswith("ANTHROPIC_API_KEY="):
+        key = key.split("=", 1)[1].strip().strip("\"'")
     if not key:
         raise HTTPException(400, "Automatic reading isn't set up yet - add ANTHROPIC_API_KEY in Render (see the Wages window)")
     body = json.dumps({
@@ -2500,7 +2502,8 @@ def ai_read_rota(image: bytes, media_type: str, week: date):
             pass
         log.warning("Hours sheet reading failed: %s %s", e.code, detail)
         if e.code in (401, 403):
-            raise HTTPException(400, "The Anthropic API key was refused - check ANTHROPIC_API_KEY in Render")
+            hint = " It should start sk-ant-api03-." if not key.startswith("sk-ant-") else ""
+            raise HTTPException(400, f"The Anthropic API key was refused ({detail or e.code}) - check ANTHROPIC_API_KEY in Render.{hint}")
         if "credit" in detail.lower():
             raise HTTPException(400, "The Anthropic account has no credit left - top it up at console.anthropic.com")
         raise HTTPException(502, f"Couldn't read the photo just now ({e.code}) - try again, or type the hours in")
