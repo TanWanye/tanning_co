@@ -835,15 +835,17 @@
       var ts = w.timesheets.find(function (t) { return t.shop === shop; });
       var up = '<label class="btn btn-sm' + (ts ? ' btn-ghost' : '') + ' file-btn">' + (ts ? 'Replace photo' : 'Upload photo') +
         '<input type="file" accept="image/*" data-wage-photo="' + esc(shop) + '"></label>';
+      var sheet = '<div class="mt"><a class="link-btn small" href="/print/hours-sheet?shop=' + encodeURIComponent(shop) + '&week=' + shiftWeek(w.week_start, 1) +
+        '" target="_blank" rel="noopener">Print hours sheet for w/c ' + esc(weekLabel(shiftWeek(w.week_start, 1)).split(' – ')[0]) + '</a></div>';
       if (!ts) {
         return '<div class="panel wage-card"><h3>' + esc(shop) + '</h3><p class="muted small">No hours sheet for this week yet.</p>' +
-          '<div class="form-actions start">' + up + '<button class="btn btn-sm btn-ghost" data-action="wage-type" data-shop="' + esc(shop) + '">Type hours in</button></div></div>';
+          '<div class="form-actions start">' + up + '<button class="btn btn-sm btn-ghost" data-action="wage-type" data-shop="' + esc(shop) + '">Type hours in</button></div>' + sheet + '</div>';
       }
       return '<div class="panel wage-card"><h3>' + esc(shop) + ' <span class="tag ' + (ts.status === 'approved' ? 'ok' : 'warn') + '">' +
         (ts.status === 'approved' ? 'Approved' : 'Not approved') + '</span></h3>' +
         '<div class="wage-sum"><b>' + hrs(ts.total_hours) + '</b> hours · <b>' + money(ts.total_pay) + '</b> · ' + ts.people.length + ' staff</div>' +
         '<div class="form-actions start"><button class="btn btn-sm" data-action="wage-open" data-id="' + ts.id + '">Open</button>' +
-        (ts.status !== 'approved' ? up : '') + '</div></div>';
+        (ts.status !== 'approved' ? up : '') + '</div>' + sheet + '</div>';
     }).join('');
     var people = w.people.length ?
       '<table class="data"><thead><tr><th>Name</th><th>Salon</th><th class="num">Hours</th><th class="num">Gross pay</th></tr></thead><tbody>' +

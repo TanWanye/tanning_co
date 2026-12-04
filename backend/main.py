@@ -2427,6 +2427,11 @@ def offline_entered():
     return [dict(r) for r in rows]
 
 
+@app.get("/print/hours-sheet")
+def print_hours_sheet():
+    return FileResponse(os.path.join(FRONTEND_DIR, "hours-sheet.html"))
+
+
 @app.get("/print/offline-log")
 def print_offline_log():
     return FileResponse(os.path.join(FRONTEND_DIR, "print-log.html"))
@@ -2461,6 +2466,9 @@ def week_monday(text: str) -> date:
 
 AI_PROMPT = """This is a photo of the staff hours sheet for one salon of The Tanning Co. for the week starting {week}.
 For every member of staff on the sheet, read the hours they worked on each day, exactly as the sheet shows.
+It is usually The Tanning Co. "Weekly hours sheet": each line is one shift with Day, Staff name, Start, Finish, Hours
+and Initials. Use the Hours column; if it's blank, work it out from Start and Finish. Use the line's Day (the day
+label covers the lines beneath it until the next day). Ignore the weekly totals box except to check against.
 - If hours are written (e.g. 7, 5.5, 7hrs), use them.
 - If only times are written (e.g. 9-4, 4-8, 9am-7pm, 10-3), work out the hours from the times (9-4 = 7, 4-8 = 4).
 - If someone worked two shifts on the same day, add them together and put both times in "times" (e.g. "9-4, 4-8").

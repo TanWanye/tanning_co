@@ -104,6 +104,9 @@ recommended for that skin type.
   Someone who works at both salons is added together by name. **Download Excel** gives a pay summary plus each
   salon's grid. Figures are gross pay, before tax and NI.
 * No photo, or reading not set up? **Type hours in** gives an empty grid.
+* **Weekly hours sheet:** in the Wages window each salon has "Print hours sheet for w/c …" (or go to
+  `/print/hours-sheet`). One A4 page: one line per person per shift with Day, Name, Start, Finish, Hours and Initials,
+  plus a weekly totals box. The photo reader is set up for this layout.
 * Photos are kept on the disk (`/data/wages`) and wages are in the daily backup's **Wages** sheet.
 
 **Switching on automatic reading:** create an API key at console.anthropic.com (add a little credit under

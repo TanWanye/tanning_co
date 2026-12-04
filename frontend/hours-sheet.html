@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<title>Weekly hours sheet | The Tanning Co. Coventry</title>
+<link rel="stylesheet" href="/static/css/hours-sheet.css?v=20261204d">
+</head>
+<body>
+<div class="toolbar no-print">
+  <div><b>Weekly hours sheet</b> – print one for each salon every week. At the end of the week, photograph it and upload it in More → Wages.</div>
+  <form class="opts" id="opts">
+    <label>Salon <select name="shop"><option value="">Blank</option><option>Wyken</option><option>Earlsdon</option></select></label>
+    <label>Week starting <input type="date" name="week"></label>
+    <button type="button" id="printBtn">Print</button>
+    <a href="/">Back</a>
+  </form>
+</div>
+
+<main class="sheet">
+  <header class="head">
+    <div class="brand"><span class="sun" aria-hidden="true"></span><div><div class="name">The Tanning Co.</div><div class="sub">Coventry</div></div></div>
+    <h1>Weekly hours sheet</h1>
+  </header>
+
+  <section class="meta">
+    <div class="box salon"><span class="lbl">Salon</span>
+      <span class="tick" data-shop="Wyken"><i></i> Wyken</span>
+      <span class="tick" data-shop="Earlsdon"><i></i> Earlsdon</span></div>
+    <div class="box week"><span class="lbl">Week starting (Monday)</span><span class="val" id="weekVal">___ / ___ / 20___</span></div>
+  </section>
+
+  <p class="how"><b>One line per person per shift.</b> Write the <b>start</b> and <b>finish</b> time (24-hour, e.g. 09:00 and 16:00)
+  and the <b>hours worked</b> (e.g. 7 or 5.5 – half an hour is .5). Two shifts on one day = two lines. Initial your own line.</p>
+
+  <table class="grid">
+    <colgroup><col class="c-day"><col class="c-name"><col class="c-time"><col class="c-time"><col class="c-hrs"><col class="c-init"></colgroup>
+    <thead><tr><th>Day</th><th>Staff name</th><th>Start</th><th>Finish</th><th>Hours</th><th>Initials</th></tr></thead>
+    <tbody>
+<tr class="day-start"><td class="day" rowspan="4"><b>Monday</b><span class="date" data-day="0"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="4"><b>Tuesday</b><span class="date" data-day="1"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="4"><b>Wednesday</b><span class="date" data-day="2"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="4"><b>Thursday</b><span class="date" data-day="3"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="4"><b>Friday</b><span class="date" data-day="4"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="3"><b>Saturday</b><span class="date" data-day="5"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class="day-start"><td class="day" rowspan="3"><b>Sunday</b><span class="date" data-day="6"></span></td><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+<tr class=""><td></td><td class="t">:</td><td class="t">:</td><td></td><td></td></tr>
+    </tbody>
+  </table>
+
+  <section class="bottom">
+    <table class="totals">
+      <thead><tr><th>Staff name</th><th>Week total hrs</th><th>Checked ✓</th></tr></thead>
+      <tbody>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+      </tbody>
+    </table>
+    <div class="sign">
+      <div class="line"><span class="lbl">Manager</span><span class="fill"></span></div>
+      <div class="line"><span class="lbl">Signed</span><span class="fill"></span></div>
+      <div class="line"><span class="lbl">Date</span><span class="fill"></span></div>
+      <p class="note">Wages are worked out from the Hours column at the current pay rate. Keep this sheet until the wages are approved in the system.</p>
+    </div>
+  </section>
+</main>
+<script src="/static/js/hours-sheet.js?v=20261204d"></script>
+</body>
+</html>
