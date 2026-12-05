@@ -92,6 +92,21 @@ recommended for that skin type.
   "Show lines already entered" lists them, and each batch is in the Activity log.
 * Lines older than 60 days can't be entered this way.
 
+## Settings (managers only)
+
+**More → Settings: salons, beds & prices.** Everything that changes over time, without touching the code:
+* **Salons & hours** – name, address, phone and opening hours (shown on the bed board, the customer page and the
+  printed sheets). Add a salon, rename one (all its old customers, sales, sessions, wages and beds are renamed too),
+  or close one (it and its beds disappear from the board; at least one salon stays open).
+* **Beds** – rename, switch Stand-up / Lay-down, reorder, add or remove beds for each salon. A bed in use can't be
+  removed; removed beds keep their past sessions.
+* **Prices & offers** – edit any name, price, minutes or staff note, show/hide items (switch offers on and off), add
+  new courses, packs, offers or unlimited packages of any length (e.g. 14 days, 3 months), reorder and remove.
+  Changes apply to new sales only. The price list is no longer reset when the app restarts.
+* **Rules** – how far into minus customers can go, minutes a day on unlimited packages, months before minutes
+  expire, longest single session, and the staff pay rate.
+* Every change is recorded in the Activity log. Staff logins, email & SMS and backups stay in the More menu.
+
 ## Wages (managers only)
 
 **More → Wages.** Pick the week (Monday–Sunday), then for each salon **Upload photo** of that week's hours sheet.

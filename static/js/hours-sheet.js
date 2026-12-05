@@ -24,6 +24,17 @@
     });
     document.title = 'Hours sheet' + (shop ? ' – ' + shop : '') + (m ? ' – w/c ' + iso(m) : '') + ' | The Tanning Co.';
   }
+  async function loadSalons() {
+    try {
+      var r = await fetch('/api/public/salons', { headers: { 'X-Requested-With': 'fetch' } });
+      var salons = r.ok ? await r.json() : [];
+      if (!salons.length) return;
+      var esc = function (v) { var d = document.createElement('span'); d.textContent = v; return d.innerHTML; };
+      form.shop.innerHTML = '<option value="">Blank</option>' + salons.map(function (x) { return '<option>' + esc(x.name) + '</option>'; }).join('');
+      document.getElementById('salonTicks').innerHTML = '<span class="lbl">Salon</span>' + salons.map(function (x) {
+        return '<span class="tick" data-shop="' + esc(x.name) + '"><i></i> ' + esc(x.name) + '</span>'; }).join('');
+    } catch (e) { /* keep the built-in list */ }
+  }
   if (params.get('shop')) form.shop.value = params.get('shop');
   if (params.get('week')) { var m = monday(params.get('week')); if (m) form.week.value = iso(m); }
   form.addEventListener('change', function () {
@@ -32,5 +43,9 @@
     apply();
   });
   document.getElementById('printBtn').addEventListener('click', function () { window.print(); });
+  loadSalons().then(function () {
+    if (params.get('shop')) form.shop.value = params.get('shop');
+    apply();
+  });
   apply();
 })();

@@ -59,7 +59,11 @@ CUSTOMER_COOKIE = "ttc_customer"
 STAFF_SESSION_HOURS = int(os.environ.get("STAFF_SESSION_HOURS", "12"))
 CUSTOMER_SESSION_MINUTES = 30
 MIN_PASSWORD_LENGTH = 10
-SHOPS = ("Wyken", "Earlsdon")
+SHOPS = ("Wyken", "Earlsdon")       # replaced from the shops table at start-up (open salons only)
+ALL_SHOPS = SHOPS                   # every salon, including closed ones (for old records)
+DEFAULT_SHOPS = [("Wyken", "50 Torcross Ave, CV2 3NQ", "024 7665 9966", "Mon–Sat 9–9 · Sun 10–3"),
+                 ("Earlsdon", "116 Albany Rd, CV5 6NG", "024 7667 4922", "Mon–Fri 9–9 · Sat 9–7 · Sun 10–3")]
+MAX_SESSION_MINUTES = 30            # longest single session; managers can change it
 SKIN_TYPES = ("1", "2", "3", "4", "5", "6")
 ID_TYPES = ("Driving licence", "Passport", "PASS card", "Other")
 
@@ -315,9 +319,23 @@ def init_db():
             username TEXT, action TEXT, detail TEXT, ip TEXT
         )''')
 
-        # Rooms: Wyken 1-6, Earlsdon 7-12
-        if c.execute("SELECT COUNT(*) FROM rooms").fetchone()[0] != 12:
-            c.execute("DELETE FROM rooms")
+        # Salons (managers can add, rename and close them)
+        c.execute('''CREATE TABLE IF NOT EXISTS shops (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL COLLATE NOCASE,
+            address TEXT, phone TEXT, hours TEXT,
+            active INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0
+        )''')
+        if c.execute("SELECT COUNT(*) FROM shops").fetchone()[0] == 0:
+            for i, (n, a, ph, h) in enumerate(DEFAULT_SHOPS):
+                c.execute("INSERT INTO shops (name, address, phone, hours, sort) VALUES (?, ?, ?, ?, ?)", (n, a, ph, h, i))
+        shop_names = [r[0] for r in c.execute("SELECT name FROM shops ORDER BY sort, id").fetchall()]
+
+        # Beds: Wyken 1-6, Earlsdon 7-12 to start with; managers can add, rename and remove them
+        add_column(c, "rooms", "shop", "TEXT")
+        add_column(c, "rooms", "active", "INTEGER NOT NULL DEFAULT 1")
+        add_column(c, "rooms", "sort", "INTEGER NOT NULL DEFAULT 0")
+        if c.execute("SELECT COUNT(*) FROM rooms").fetchone()[0] == 0:
             for i in range(1, 4):
                 c.execute("INSERT INTO rooms (id, name, type) VALUES (?, ?, 'Stand-up')", (i, f"Wyken Stand-up {i}"))
             for i in range(4, 7):
@@ -326,27 +344,36 @@ def init_db():
                 c.execute("INSERT INTO rooms (id, name, type) VALUES (?, ?, 'Stand-up')", (i, f"Earlsdon Stand-up {i-6}"))
             for i in range(10, 13):
                 c.execute("INSERT INTO rooms (id, name, type) VALUES (?, ?, 'Lay-down')", (i, f"Earlsdon Lay-down {i-6}"))
+        for r in c.execute("SELECT id, name FROM rooms WHERE shop IS NULL OR shop = ''").fetchall():
+            shop = next((n for n in shop_names if r["name"].startswith(n + " ")), None)
+            c.execute("UPDATE rooms SET shop = ?, sort = ? WHERE id = ?", (shop or (shop_names[0] if shop_names else ""), r["id"], r["id"]))
 
         # Rename lie-down beds to lay-down on existing databases (and in past session records)
         c.execute("UPDATE rooms SET name = REPLACE(name, 'Lie-down', 'Lay-down'), type = REPLACE(type, 'Lie-down', 'Lay-down')")
         c.execute("UPDATE sessions SET room_name = REPLACE(room_name, 'Lie-down', 'Lay-down') WHERE room_name LIKE '%Lie-down%'")
 
-        # Price list. Prices and names are refreshed on every start; the show/hide
-        # setting of special offers is kept (managers switch offers on and off).
+        # Price list. The built-in list is only used to fill an empty price list (and once more on systems
+        # from before the manager settings existed). After that the managers' own prices are kept.
         for col, typ in [("code", "TEXT"), ("minutes", "INTEGER DEFAULT 0"), ("active", "INTEGER DEFAULT 1"),
-                         ("note", "TEXT"), ("sort", "INTEGER DEFAULT 0")]:
+                         ("note", "TEXT"), ("sort", "INTEGER DEFAULT 0"), ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                         ("period_unit", "TEXT"), ("period_count", "INTEGER")]:
             add_column(c, "products", col, typ)
-        c.execute("DELETE FROM products WHERE code IS NULL")   # old-style rows from before this version
-        for sort, (code, name, price, cat, mins, note, default_active) in enumerate(PRICE_LIST):
-            row = c.execute("SELECT id FROM products WHERE code = ?", (code,)).fetchone()
-            if row:
-                c.execute("UPDATE products SET name = ?, price = ?, category = ?, minutes = ?, note = ?, sort = ? WHERE id = ?",
-                          (name, price, cat, mins, note, sort, row["id"]))
-            else:
-                c.execute("""INSERT INTO products (code, name, price, category, minutes, note, active, sort, image)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '/static/images/minutes.jpg')""",
-                          (code, name, price, cat, mins, note, default_active, sort))
-        c.execute(f"DELETE FROM products WHERE code NOT IN ({','.join('?' * len(PRICE_LIST))})", [p[0] for p in PRICE_LIST])
+        seeded = c.execute("SELECT value FROM app_settings WHERE key = 'price_list_seeded'").fetchone()
+        if not seeded:
+            c.execute("DELETE FROM products WHERE code IS NULL")   # old-style rows from before this version
+            for sort, (code, name, price, cat, mins, note, default_active) in enumerate(PRICE_LIST):
+                row = c.execute("SELECT id FROM products WHERE code = ?", (code,)).fetchone()
+                if row:
+                    c.execute("UPDATE products SET name = ?, price = ?, category = ?, minutes = ?, note = ?, sort = ? WHERE id = ?",
+                              (name, price, cat, mins, note, sort, row["id"]))
+                else:
+                    c.execute("""INSERT INTO products (code, name, price, category, minutes, note, active, sort, image)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '/static/images/minutes.jpg')""",
+                              (code, name, price, cat, mins, note, default_active, sort))
+            c.execute(f"DELETE FROM products WHERE code NOT IN ({','.join('?' * len(PRICE_LIST))})", [p[0] for p in PRICE_LIST])
+            c.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('price_list_seeded', '1')")
+        c.execute("UPDATE products SET period_unit = 'day', period_count = 7 WHERE code = 'UNL_WEEK' AND period_unit IS NULL")
+        c.execute("UPDATE products SET period_unit = 'month', period_count = 1 WHERE code = 'UNL_MONTH' AND period_unit IS NULL")
 
         # Give every customer an unsubscribe token for email links
         for row in c.execute("SELECT id FROM customers WHERE unsubscribe_token IS NULL").fetchall():
@@ -375,6 +402,62 @@ def init_db():
 
         c.execute("DELETE FROM staff_sessions WHERE expires_at < ?", (now_str(),))
         c.execute("DELETE FROM customer_sessions WHERE expires_at < ?", (now_str(),))
+        load_shops(c)
+        load_rules(c)
+
+
+# ---------------------------------------------------------------------------
+# Settings managers can change: salons and rules (prices live in the products table)
+# ---------------------------------------------------------------------------
+RULES = {  # key: (default, min, max, description)
+    "max_owed_minutes": (30, 0, 120, "How far a customer can go into minus (minutes)"),
+    "package_daily_minutes": (15, 1, 60, "Minutes a day on an unlimited package"),
+    "minutes_valid_months": (12, 1, 60, "Months before bought minutes expire"),
+    "max_session_minutes": (30, 5, 60, "Longest single session (minutes)"),
+}
+
+
+def load_shops(c):
+    global SHOPS, ALL_SHOPS
+    rows = c.execute("SELECT name, active FROM shops ORDER BY sort, id").fetchall()
+    ALL_SHOPS = tuple(r["name"] for r in rows) or ALL_SHOPS
+    SHOPS = tuple(r["name"] for r in rows if r["active"]) or SHOPS
+
+
+def load_rules(c):
+    global MAX_OWED_MINUTES, PACKAGE_DAILY_MINUTES, MINUTES_VALID_MONTHS, MAX_SESSION_MINUTES
+    vals = {}
+    for key, (default, lo, hi, _) in RULES.items():
+        row = c.execute("SELECT value FROM app_settings WHERE key = ?", ("rule_" + key,)).fetchone()
+        try:
+            v = int(row[0]) if row else default
+        except (TypeError, ValueError):
+            v = default
+        vals[key] = max(lo, min(hi, v))
+    MAX_OWED_MINUTES = vals["max_owed_minutes"]
+    PACKAGE_DAILY_MINUTES = vals["package_daily_minutes"]
+    MINUTES_VALID_MONTHS = vals["minutes_valid_months"]
+    MAX_SESSION_MINUTES = vals["max_session_minutes"]
+    return vals
+
+
+def package_end(start: date, product, qty: int = 1) -> date:
+    """When an unlimited package bought on `start` ends."""
+    unit = product["period_unit"] or ("month" if product["code"] == "UNL_MONTH" else "day")
+    count = product["period_count"] or (1 if unit == "month" else 7)
+    return add_months(start, count * qty) if unit == "month" else start + timedelta(days=count * qty)
+
+
+def package_label(product) -> str:
+    unit = product["period_unit"] or ("month" if product["code"] == "UNL_MONTH" else "day")
+    count = product["period_count"] or (1 if unit == "month" else 7)
+    if unit == "day" and count == 7:
+        return "weekly"
+    if unit == "month" and count == 1:
+        return "monthly"
+    if unit == "day" and count % 7 == 0:
+        return f"{count // 7}-week"
+    return f"{count}-{'month' if unit == 'month' else 'day'}"
 
 
 def now_str():
@@ -546,7 +629,7 @@ def package_status(c, customer_id):
 
 def start_session(c, customer_id, room_id, minutes, use_package=None, who=""):
     """Start a customer on a free bed, paid from their unlimited package (15 min a day) or their minutes."""
-    if minutes < 1 or minutes > 30:
+    if minutes < 1 or minutes > MAX_SESSION_MINUTES:
         raise HTTPException(400, "Minutes must be between 1 and 30")
     expire_due(c, customer_id)
     customer = c.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
@@ -606,7 +689,7 @@ def staff_name(request: Request) -> str:
 
 
 def shop_from_room(name: str) -> str:
-    for s in SHOPS:
+    for s in sorted(ALL_SHOPS, key=len, reverse=True):
         if (name or "").startswith(s):
             return s
     return "Unknown"
@@ -663,13 +746,13 @@ init_db()
 # ---------------------------------------------------------------------------
 PUBLIC_PATHS = {
     "/login", "/customer", "/robots.txt", "/healthz", "/unsubscribe", "/favicon.ico", "/manifest.webmanifest",
-    "/api/auth/login", "/api/auth/status",
+    "/api/auth/login", "/api/auth/status", "/api/public/salons",
     "/api/public/register",
     "/api/customer/login", "/api/customer/logout", "/api/customer/me", "/api/customer/my-history",
 }
 PUBLIC_PREFIXES = ("/static/",)
 ADMIN_PREFIXES = ("/api/email/", "/api/sms/", "/api/import/", "/api/export/", "/api/staff", "/api/audit", "/api/offers",
-                  "/api/backups", "/api/wages")
+                  "/api/backups", "/api/wages", "/api/settings")
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 SECURITY_HEADERS = {
@@ -1036,11 +1119,15 @@ def audit_log(limit: int = 200):
 @app.get("/api/rooms")
 def get_rooms():
     with db() as conn:
-        rooms = conn.execute("SELECT id, name, type, status, customer_name, customer_id, remaining_minutes, started_at FROM rooms ORDER BY id").fetchall()
+        rooms = conn.execute("""SELECT r.id, r.name, r.type, r.status, r.customer_name, r.customer_id, r.remaining_minutes,
+                                       r.started_at, r.shop
+                                FROM rooms r LEFT JOIN shops s ON s.name = r.shop
+                                WHERE r.active = 1 AND COALESCE(s.active, 1) = 1
+                                ORDER BY COALESCE(s.sort, 0), r.sort, r.id""").fetchall()
     out = []
     for r in rooms:
         d = dict(r)
-        d["shop"] = shop_from_room(d["name"])
+        d["shop"] = d["shop"] or shop_from_room(d["name"])
         out.append(d)
     return out
 
@@ -1260,14 +1347,15 @@ def mark_id_checked(customer_id: int, data: IdCheck, request: Request):
 def get_products():
     """Products staff can sell: everything except special offers that are switched off."""
     with db() as conn:
-        rows = conn.execute("SELECT id, code, name, price, category, minutes, note FROM products WHERE active = 1 ORDER BY sort").fetchall()
+        rows = conn.execute("""SELECT id, code, name, price, category, minutes, note, period_unit, period_count
+                               FROM products WHERE active = 1 AND archived = 0 ORDER BY sort, id""").fetchall()
     return [dict(p) for p in rows]
 
 
 @app.get("/api/offers")
 def list_offers():
     with db() as conn:
-        rows = conn.execute("SELECT id, code, name, price, minutes, note, active FROM products WHERE category = 'offer' ORDER BY sort").fetchall()
+        rows = conn.execute("SELECT id, code, name, price, minutes, note, active FROM products WHERE category = 'offer' AND archived = 0 ORDER BY sort, id").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1280,6 +1368,305 @@ def set_offer_active(product_id: int, data: OfferActive, request: Request):
         conn.execute("UPDATE products SET active = ? WHERE id = ?", (1 if data.active else 0, product_id))
     audit(request, "offer_shown" if data.active else "offer_hidden", row["name"])
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Manager settings: salons, beds, prices & offers, rules
+# ---------------------------------------------------------------------------
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 '&().\-]{0,39}$")
+CATEGORIES = ("session", "package", "offer", "unlimited")
+
+
+def shop_rows(c, include_closed=True):
+    q = "SELECT id, name, address, phone, hours, active, sort FROM shops" + ("" if include_closed else " WHERE active = 1") + " ORDER BY sort, id"
+    return [dict(r) for r in c.execute(q).fetchall()]
+
+
+def rules_json():
+    return {"max_owed_minutes": MAX_OWED_MINUTES, "package_daily_minutes": PACKAGE_DAILY_MINUTES,
+            "minutes_valid_months": MINUTES_VALID_MONTHS, "max_session_minutes": MAX_SESSION_MINUTES}
+
+
+@app.get("/api/config")
+def staff_config():
+    """What every staff screen needs to know: open salons and the current rules."""
+    with db() as conn:
+        return {"shops": shop_rows(conn, include_closed=False), "rules": rules_json(), "pay_rate": pay_rate()}
+
+
+@app.get("/api/public/salons")
+def public_salons():
+    with db() as conn:
+        return [{k: r[k] for k in ("name", "address", "phone", "hours")} for r in shop_rows(conn, include_closed=False)]
+
+
+@app.get("/api/settings")
+def settings_all():
+    with db() as conn:
+        c = conn.cursor()
+        beds = [dict(r) for r in c.execute("""SELECT id, name, type, shop, active, sort, status FROM rooms ORDER BY shop, sort, id""").fetchall()]
+        for b in beds:
+            b["label"] = b["name"][len(b["shop"]) + 1:] if b["shop"] and b["name"].startswith(b["shop"] + " ") else b["name"]
+        products = [dict(r) for r in c.execute("""SELECT id, code, name, price, category, minutes, note, active, archived, sort,
+                                                         period_unit, period_count FROM products ORDER BY archived, sort, id""").fetchall()]
+        return {"shops": shop_rows(c), "beds": beds, "products": products, "rules": rules_json(),
+                "rule_info": {k: {"min": v[1], "max": v[2], "label": v[3], "default": v[0]} for k, v in RULES.items()},
+                "pay_rate": pay_rate(), "categories": CATEGORIES}
+
+
+class ShopIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=40)
+    address: str = Field("", max_length=120)
+    phone: str = Field("", max_length=30)
+    hours: str = Field("", max_length=120)
+    active: bool = True
+    sort: Optional[int] = None
+
+
+def clean_name(n: str, what: str) -> str:
+    n = " ".join((n or "").split())
+    if not NAME_RE.match(n) or n.lower() in ("all", "both", "unknown"):
+        raise HTTPException(400, f"Choose a different {what} name (letters, numbers and spaces)")
+    return n
+
+
+@app.post("/api/settings/shops")
+def settings_add_shop(data: ShopIn, request: Request):
+    name = clean_name(data.name, "salon")
+    with db() as conn:
+        c = conn.cursor()
+        if c.execute("SELECT 1 FROM shops WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
+            raise HTTPException(400, f"There's already a salon called {name}")
+        sort = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM shops").fetchone()[0]
+        c.execute("INSERT INTO shops (name, address, phone, hours, active, sort) VALUES (?, ?, ?, ?, 1, ?)",
+                  (name, data.address.strip(), data.phone.strip(), data.hours.strip(), sort))
+        load_shops(c)
+    audit(request, "salon_added", name)
+    return {"ok": True}
+
+
+@app.put("/api/settings/shops/{shop_id}")
+def settings_update_shop(shop_id: int, data: ShopIn, request: Request):
+    name = clean_name(data.name, "salon")
+    with db() as conn:
+        c = conn.cursor()
+        c.execute("BEGIN IMMEDIATE")
+        old = c.execute("SELECT * FROM shops WHERE id = ?", (shop_id,)).fetchone()
+        if not old:
+            raise HTTPException(404, "Salon not found")
+        if c.execute("SELECT 1 FROM shops WHERE name = ? COLLATE NOCASE AND id != ?", (name, shop_id)).fetchone():
+            raise HTTPException(400, f"There's already a salon called {name}")
+        if not data.active and old["active"]:
+            if c.execute("SELECT 1 FROM rooms WHERE shop = ? AND status = 'occupied'", (old["name"],)).fetchone():
+                raise HTTPException(400, f"A bed at {old['name']} is in use - wait until it's finished")
+            if c.execute("SELECT COUNT(*) FROM shops WHERE active = 1 AND id != ?", (shop_id,)).fetchone()[0] == 0:
+                raise HTTPException(400, "At least one salon must stay open")
+            c.execute("DELETE FROM waitlist WHERE shop = ? OR room_id IN (SELECT id FROM rooms WHERE shop = ?)", (old["name"], old["name"]))
+        if name != old["name"]:
+            o = old["name"]
+            # Rename everywhere so old records stay with the salon
+            for table in ("customers", "orders", "sessions", "waitlist", "timesheets"):
+                c.execute(f"UPDATE {table} SET shop = ? WHERE shop = ?", (name, o))
+            c.execute("UPDATE rooms SET shop = ?, name = ? || substr(name, ?) WHERE shop = ?", (name, name, len(o) + 1, o))
+            for table in ("sessions", "package_uses"):
+                c.execute(f"UPDATE {table} SET room_name = ? || substr(room_name, ?) WHERE room_name LIKE ?", (name, len(o) + 1, o + " %"))
+        c.execute("UPDATE shops SET name = ?, address = ?, phone = ?, hours = ?, active = ?, sort = COALESCE(?, sort) WHERE id = ?",
+                  (name, data.address.strip(), data.phone.strip(), data.hours.strip(), 1 if data.active else 0, data.sort, shop_id))
+        load_shops(c)
+    audit(request, "salon_updated", f"{old['name']}" + (f" -> {name}" if name != old["name"] else "") + ("" if data.active else " (closed)"))
+    return {"ok": True}
+
+
+class BedIn(BaseModel):
+    shop: Optional[str] = None
+    label: str = Field(..., min_length=1, max_length=40)
+    type: str = "Stand-up"
+
+
+@app.post("/api/settings/beds")
+def settings_add_bed(data: BedIn, request: Request):
+    label = clean_name(data.label, "bed")
+    if data.type not in ("Stand-up", "Lay-down"):
+        raise HTTPException(400, "Choose Stand-up or Lay-down")
+    with db() as conn:
+        c = conn.cursor()
+        if not c.execute("SELECT 1 FROM shops WHERE name = ?", (data.shop or "",)).fetchone():
+            raise HTTPException(400, "Choose the salon")
+        full = f"{data.shop} {label}"
+        if c.execute("SELECT 1 FROM rooms WHERE name = ? COLLATE NOCASE AND active = 1", (full,)).fetchone():
+            raise HTTPException(400, f"{data.shop} already has a bed called {label}")
+        new_id = c.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM rooms").fetchone()[0]
+        sort = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM rooms WHERE shop = ?", (data.shop,)).fetchone()[0]
+        c.execute("INSERT INTO rooms (id, name, type, shop, active, sort, status) VALUES (?, ?, ?, ?, 1, ?, 'available')",
+                  (new_id, full, data.type, data.shop, sort))
+    audit(request, "bed_added", full)
+    return {"ok": True, "id": new_id}
+
+
+@app.put("/api/settings/beds/{bed_id}")
+def settings_update_bed(bed_id: int, data: BedIn, request: Request):
+    label = clean_name(data.label, "bed")
+    if data.type not in ("Stand-up", "Lay-down"):
+        raise HTTPException(400, "Choose Stand-up or Lay-down")
+    with db() as conn:
+        c = conn.cursor()
+        bed = c.execute("SELECT * FROM rooms WHERE id = ?", (bed_id,)).fetchone()
+        if not bed:
+            raise HTTPException(404, "Bed not found")
+        full = f"{bed['shop']} {label}"
+        if c.execute("SELECT 1 FROM rooms WHERE name = ? COLLATE NOCASE AND active = 1 AND id != ?", (full, bed_id)).fetchone():
+            raise HTTPException(400, f"{bed['shop']} already has a bed called {label}")
+        c.execute("UPDATE rooms SET name = ?, type = ? WHERE id = ?", (full, data.type, bed_id))
+    audit(request, "bed_updated", f"{bed['name']} -> {full} ({data.type})")
+    return {"ok": True}
+
+
+@app.post("/api/settings/beds/{bed_id}/move")
+def settings_move_bed(bed_id: int, direction: str = "up"):
+    with db() as conn:
+        c = conn.cursor()
+        bed = c.execute("SELECT id, shop FROM rooms WHERE id = ?", (bed_id,)).fetchone()
+        if not bed:
+            raise HTTPException(404, "Bed not found")
+        ids = [r[0] for r in c.execute("SELECT id FROM rooms WHERE shop = ? AND active = 1 ORDER BY sort, id", (bed["shop"],)).fetchall()]
+        i = ids.index(bed_id)
+        j = i - 1 if direction == "up" else i + 1
+        if 0 <= j < len(ids):
+            ids[i], ids[j] = ids[j], ids[i]
+        for n, rid in enumerate(ids):
+            c.execute("UPDATE rooms SET sort = ? WHERE id = ?", (n, rid))
+    return {"ok": True}
+
+
+@app.delete("/api/settings/beds/{bed_id}")
+def settings_remove_bed(bed_id: int, request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        bed = c.execute("SELECT * FROM rooms WHERE id = ?", (bed_id,)).fetchone()
+        if not bed:
+            raise HTTPException(404, "Bed not found")
+        if bed["status"] == "occupied":
+            raise HTTPException(400, "That bed is in use - wait until the session is finished")
+        if c.execute("SELECT COUNT(*) FROM rooms WHERE shop = ? AND active = 1 AND id != ?", (bed["shop"], bed_id)).fetchone()[0] == 0:
+            raise HTTPException(400, "A salon needs at least one bed - close the salon instead")
+        c.execute("DELETE FROM waitlist WHERE room_id = ?", (bed_id,))
+        c.execute("UPDATE rooms SET active = 0 WHERE id = ?", (bed_id,))   # kept so old sessions still make sense
+    audit(request, "bed_removed", bed["name"])
+    return {"ok": True}
+
+
+class ProductIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=60)
+    price: float = Field(..., ge=0, le=1000)
+    category: str
+    minutes: int = Field(0, ge=0, le=1000)
+    note: Optional[str] = Field("", max_length=200)
+    active: bool = True
+    period_unit: Optional[str] = None
+    period_count: Optional[int] = Field(None, ge=1, le=366)
+
+
+def check_product(data: ProductIn):
+    if data.category not in CATEGORIES:
+        raise HTTPException(400, "Choose a type")
+    if data.category == "unlimited":
+        if data.period_unit not in ("day", "month") or not data.period_count:
+            raise HTTPException(400, "Say how long the unlimited package lasts")
+        if data.period_unit == "month" and data.period_count > 24:
+            raise HTTPException(400, "Unlimited packages can last up to 24 months")
+        data.minutes = 0
+    else:
+        if data.minutes < 1:
+            raise HTTPException(400, "Enter how many minutes it adds")
+        data.period_unit, data.period_count = None, None
+    data.name = " ".join(data.name.split())
+
+
+@app.post("/api/settings/products")
+def settings_add_product(data: ProductIn, request: Request):
+    check_product(data)
+    with db() as conn:
+        c = conn.cursor()
+        sort = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM products").fetchone()[0]
+        c.execute("""INSERT INTO products (code, name, price, category, minutes, note, active, sort, period_unit, period_count, image)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '/static/images/minutes.jpg')""",
+                  ("P_" + secrets.token_hex(4).upper(), data.name, round(data.price, 2), data.category, data.minutes,
+                   (data.note or "").strip() or None, 1 if data.active else 0, sort, data.period_unit, data.period_count))
+    audit(request, "price_added", f"{data.name} £{data.price:.2f}")
+    return {"ok": True}
+
+
+@app.put("/api/settings/products/{product_id}")
+def settings_update_product(product_id: int, data: ProductIn, request: Request):
+    check_product(data)
+    with db() as conn:
+        c = conn.cursor()
+        old = c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        if not old:
+            raise HTTPException(404, "Not found")
+        c.execute("""UPDATE products SET name = ?, price = ?, category = ?, minutes = ?, note = ?, active = ?,
+                            period_unit = ?, period_count = ?, archived = 0 WHERE id = ?""",
+                  (data.name, round(data.price, 2), data.category, data.minutes, (data.note or "").strip() or None,
+                   1 if data.active else 0, data.period_unit, data.period_count, product_id))
+    changes = []
+    if old["name"] != data.name: changes.append(f"name {old['name']} -> {data.name}")
+    if round(old["price"], 2) != round(data.price, 2): changes.append(f"£{old['price']:.2f} -> £{data.price:.2f}")
+    if (old["minutes"] or 0) != data.minutes: changes.append(f"{old['minutes']} -> {data.minutes} min")
+    if bool(old["active"]) != data.active: changes.append("shown" if data.active else "hidden")
+    audit(request, "price_changed", f"{data.name}: " + (", ".join(changes) or "details"))
+    return {"ok": True}
+
+
+@app.post("/api/settings/products/{product_id}/move")
+def settings_move_product(product_id: int, direction: str = "up"):
+    with db() as conn:
+        c = conn.cursor()
+        ids = [r[0] for r in c.execute("SELECT id FROM products WHERE archived = 0 ORDER BY sort, id").fetchall()]
+        if product_id not in ids:
+            raise HTTPException(404, "Not found")
+        i = ids.index(product_id)
+        j = i - 1 if direction == "up" else i + 1
+        if 0 <= j < len(ids):
+            ids[i], ids[j] = ids[j], ids[i]
+        for n, pid in enumerate(ids):
+            c.execute("UPDATE products SET sort = ? WHERE id = ?", (n, pid))
+    return {"ok": True}
+
+
+@app.delete("/api/settings/products/{product_id}")
+def settings_remove_product(product_id: int, request: Request):
+    with db() as conn:
+        row = conn.execute("SELECT name FROM products WHERE id = ?", (product_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Not found")
+        conn.execute("UPDATE products SET archived = 1, active = 0 WHERE id = ?", (product_id,))   # past sales keep their name
+    audit(request, "price_removed", row["name"])
+    return {"ok": True}
+
+
+class RulesIn(BaseModel):
+    max_owed_minutes: int
+    package_daily_minutes: int
+    minutes_valid_months: int
+    max_session_minutes: int
+
+
+@app.put("/api/settings/rules")
+def settings_rules(data: RulesIn, request: Request):
+    vals = data.model_dump() if hasattr(data, "model_dump") else data.dict()
+    for k, v in vals.items():
+        lo, hi = RULES[k][1], RULES[k][2]
+        if not lo <= v <= hi:
+            raise HTTPException(400, f"{RULES[k][3]} must be between {lo} and {hi}")
+    before = rules_json()
+    with db() as conn:
+        c = conn.cursor()
+        for k, v in vals.items():
+            c.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", ("rule_" + k, str(v)))
+        load_rules(c)
+    changed = [f"{RULES[k][3]}: {before[k]} -> {v}" for k, v in vals.items() if before[k] != v]
+    audit(request, "rules_changed", "; ".join(changed) or "no change")
+    return {"rules": rules_json()}
 
 
 @app.post("/api/orders")
@@ -1295,10 +1682,10 @@ def create_order(order: OrderCreate, request: Request):
         # Use the real prices from the price list, not whatever the browser sent
         priced = []
         for i in order.items:
-            p = c.execute("SELECT id, code, name, price, category, minutes FROM products WHERE id = ? AND active = 1", (i.id,)).fetchone()
+            p = c.execute("SELECT id, code, name, price, category, minutes, period_unit, period_count FROM products WHERE id = ? AND active = 1 AND archived = 0", (i.id,)).fetchone()
             if not p or i.qty < 1 or i.qty > 20:
                 raise HTTPException(400, "That product or offer isn't available")
-            priced.append((p["name"], p["price"], i.qty, p["category"], p["minutes"] or 0, p["code"]))
+            priced.append((p["name"], p["price"], i.qty, p["category"], p["minutes"] or 0, p))
         discount = min(max(order.discount, 0), 100)
         total = round(sum(p[1] * p[2] for p in priced) * (100 - discount) / 100, 2)
         items_str = ", ".join(f"{p[2]}x {p[0]}" for p in priced)
@@ -1321,17 +1708,17 @@ def create_order(order: OrderCreate, request: Request):
         t = today()
         order_expires = None
         paid_back = 0
-        for name, _, qty, cat, mins, code in priced:
-            if code in ("UNL_WEEK", "UNL_MONTH"):
+        for name, _, qty, cat, mins, prod in priced:
+            if cat == "unlimited":
                 # Unlimited packages give 15 min a day (no minutes balance). A new package bought while one is
                 # running starts when the current one ends.
                 cur = c.execute("SELECT package_expires FROM customers WHERE id = ?", (order.customer_id,)).fetchone()
                 start = t
                 if cur and cur["package_expires"] and cur["package_expires"] > t.isoformat():
                     start = date.fromisoformat(cur["package_expires"])
-                expires = start + timedelta(days=7 * qty) if code == "UNL_WEEK" else add_months(start, qty)
+                expires = package_end(start, prod, qty)
                 c.execute("UPDATE customers SET package_type = ?, package_expires = ? WHERE id = ?",
-                          ("weekly" if code == "UNL_WEEK" else "monthly", expires.isoformat(), order.customer_id))
+                          (package_label(prod), expires.isoformat(), order.customer_id))
             else:
                 expires = add_months(t, MINUTES_VALID_MONTHS)
                 paid_back += add_minutes(c, order.customer_id, mins * qty, t, expires, name, order_id)
@@ -1487,8 +1874,8 @@ def add_to_waitlist(data: WaitlistAdd, request: Request):
                                (data.customer_id, data.room_id, shop, shop)).fetchone()
             if dup:
                 raise HTTPException(400, f"{name} is already on that waiting list")
-            if not data.minutes or data.minutes < 1 or data.minutes > 30:
-                raise HTTPException(400, "Enter the minutes for their session (1-30)")
+            if not data.minutes or data.minutes < 1 or data.minutes > MAX_SESSION_MINUTES:
+                raise HTTPException(400, f"Enter the minutes for their session (1-{MAX_SESSION_MINUTES})")
             expire_due(conn, data.customer_id)
             cust = conn.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (data.customer_id,)).fetchone()
             if not cust:
@@ -2074,17 +2461,19 @@ def match_product(c, text: str):
     n = _norm(text)
     if not n:
         return None
-    products = c.execute("SELECT id, code, name, price, minutes FROM products").fetchall()
+    products = c.execute("SELECT id, code, name, price, minutes, category, period_unit, period_count FROM products WHERE archived = 0").fetchall()
     for p in products:
         if n in (_norm(p["name"]), _norm(p["code"]), _norm(re.sub(r"^special offer:\s*", "", p["name"], flags=re.I))):
             return p
     by_code = {p["code"]: p for p in products}
     if "unlimited" in t or "unltd" in t:
-        if "month" in t:
-            return by_code.get("UNL_MONTH")
-        if "week" in t:
-            return by_code.get("UNL_WEEK")
-        return None
+        unl = [p for p in products if p["category"] == "unlimited"]
+        for word, lab in (("month", "monthly"), ("week", "weekly")):
+            if word in t:
+                hit = [p for p in unl if package_label(p) == lab]
+                if hit:
+                    return hit[0]
+        return unl[0] if len(unl) == 1 else None
     if "cream" in t and "120" in t:
         return by_code.get("OFFER_120_CREAM")
     nums = re.findall(r"\d+", t)
@@ -2244,10 +2633,10 @@ def check_offline_lines(c, lines: List[OfflineLine], applying=False):
             st, msg = "problem", "Customer not found"
         cs = cust_state(ln.customer_id) if st is None else None
         if st is None and ln.kind == "session":
-            if not ln.minutes or ln.minutes < 1 or ln.minutes > 30:
-                st, msg = "problem", "Minutes must be 1-30"
+            if not ln.minutes or ln.minutes < 1 or ln.minutes > MAX_SESSION_MINUTES:
+                st, msg = "problem", f"Minutes must be 1-{MAX_SESSION_MINUTES}"
         if st is None and ln.kind == "sale":
-            p = c.execute("SELECT id, code, name, price, minutes FROM products WHERE id = ?", (ln.product_id or 0,)).fetchone()
+            p = c.execute("SELECT id, code, name, price, minutes, category, period_unit, period_count FROM products WHERE id = ?", (ln.product_id or 0,)).fetchone()
             if not p:
                 st, msg = "problem", "Choose what was bought"
             elif ln.price is not None and (ln.price < 0 or ln.price > 2000):
@@ -2264,10 +2653,10 @@ def check_offline_lines(c, lines: List[OfflineLine], applying=False):
             st, msg = "marked", "Ticked 'Entered in system' on the sheet - skipped"
         if st is None and ln.kind == "sale":
             p = info["product"]
-            if p["code"] in ("UNL_WEEK", "UNL_MONTH"):
+            if p["category"] == "unlimited":
                 start = d if not cs["pkg_exp"] or cs["pkg_exp"] <= d.isoformat() else date.fromisoformat(cs["pkg_exp"])
-                new_exp = start + timedelta(days=7) if p["code"] == "UNL_WEEK" else add_months(start, 1)
-                info["pkg"] = (("weekly" if p["code"] == "UNL_WEEK" else "monthly"), new_exp)
+                new_exp = package_end(start, p)
+                info["pkg"] = (package_label(p), new_exp)
                 st, msg = "ready", f"Package ends {new_exp.strftime('%d/%m/%Y')}"
                 cs["pkg_exp_new"] = new_exp.isoformat()
             else:

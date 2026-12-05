@@ -6,13 +6,13 @@
 <meta name="robots" content="noindex, nofollow">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <title>Weekly hours sheet | The Tanning Co. Coventry</title>
-<link rel="stylesheet" href="/static/css/hours-sheet.css?v=20261204d">
+<link rel="stylesheet" href="/static/css/hours-sheet.css?v=20261205b">
 </head>
 <body>
 <div class="toolbar no-print">
   <div><b>Weekly hours sheet</b> – print one for each salon every week. At the end of the week, photograph it and upload it in More → Wages.</div>
   <form class="opts" id="opts">
-    <label>Salon <select name="shop"><option value="">Blank</option><option>Wyken</option><option>Earlsdon</option></select></label>
+    <label>Salon <select name="shop" id="shopSelect"><option value="">Blank</option><option>Wyken</option><option>Earlsdon</option></select></label>
     <label>Week starting <input type="date" name="week"></label>
     <button type="button" id="printBtn">Print</button>
     <a href="/">Back</a>
@@ -26,7 +26,7 @@
   </header>
 
   <section class="meta">
-    <div class="box salon"><span class="lbl">Salon</span>
+    <div class="box salon" id="salonTicks"><span class="lbl">Salon</span>
       <span class="tick" data-shop="Wyken"><i></i> Wyken</span>
       <span class="tick" data-shop="Earlsdon"><i></i> Earlsdon</span></div>
     <div class="box week"><span class="lbl">Week starting (Monday)</span><span class="val" id="weekVal">___ / ___ / 20___</span></div>
@@ -88,6 +88,6 @@
     </div>
   </section>
 </main>
-<script src="/static/js/hours-sheet.js?v=20261204d"></script>
+<script src="/static/js/hours-sheet.js?v=20261205b"></script>
 </body>
 </html>

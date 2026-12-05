@@ -159,6 +159,27 @@
     show('login');
   });
 
+  // Salons, addresses and phone numbers come from the server (managers keep them up to date)
+  (async function loadSalons() {
+    try {
+      var r = await fetch('/api/public/salons', { headers: { 'X-Requested-With': 'fetch' } });
+      if (!r.ok) return;
+      var salons = await r.json();
+      if (!salons.length) return;
+      var e = function (v) { return String(v || '').replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+      var picked = document.querySelector('#salonChoices input:checked');
+      $('salonChoices').innerHTML = salons.map(function (s, i) {
+        return '<label class="choice"><input type="radio" name="shop" value="' + e(s.name) + '"' + (i ? '' : ' required') +
+          (picked && picked.value === s.name ? ' checked' : '') + '><span><b>' + e(s.name) + '</b><small>' + e((s.address || '').split(',')[0]) + '</small></span></label>';
+      }).join('');
+      $('salonFooter').innerHTML = salons.map(function (s) {
+        var tel = String(s.phone || '').replace(/[^0-9+]/g, '');
+        return '<div><b>' + e(s.name) + '</b>' + (s.address ? ' · ' + e(s.address) : '') + (s.phone ? ' · <a href="tel:' + e(tel) + '">' + e(s.phone) + '</a>' : '') +
+          (s.hours ? '<br><small>' + e(s.hours) + '</small>' : '') + '</div>';
+      }).join('');
+    } catch (err) { /* keep the built-in list */ }
+  })();
+
   // Already logged in (within the last 30 minutes)?
   loadAccount().catch(function () {});
   if (location.hash === '#login') show('login');

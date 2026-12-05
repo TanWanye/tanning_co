@@ -2,10 +2,10 @@
 (function () {
   'use strict';
 
-  var SITES = {
-    Wyken: { address: '50 Torcross Ave, CV2 3NQ', phone: '024 7665 9966', hours: 'Mon–Sat 9–9 · Sun 10–3' },
-    Earlsdon: { address: '116 Albany Rd, CV5 6NG', phone: '024 7667 4922', hours: 'Mon–Fri 9–9 · Sat 9–7 · Sun 10–3' }
-  };
+  // Salons and rules come from the server (managers change them in Settings)
+  var SITES = {};
+  var SHOP_NAMES = [];
+  var RULES = { max_owed_minutes: 30, package_daily_minutes: 15, minutes_valid_months: 12, max_session_minutes: 30 };
   var SKIN = {
     '1': 'Type 1 – always burns, never tans',
     '2': 'Type 2 – burns easily, tans minimally',
@@ -45,7 +45,12 @@
   function utc(ts) { return ts ? new Date(String(ts).replace(' ', 'T') + 'Z') : null; }
   function fmtDate(ts) { var d = utc(ts); return d ? d.toLocaleDateString('en-GB') : ''; }
   function fmtDateTime(ts) { var d = utc(ts); return d ? d.toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }) : ''; }
-  function shortBed(name) { return String(name).replace(/^(Wyken|Earlsdon)\s+/, ''); }
+  function shortBed(name) {
+    name = String(name);
+    var hit = SHOP_NAMES.concat(Object.keys(SITES)).sort(function (a, b) { return b.length - a.length; })
+      .find(function (s) { return name.indexOf(s + ' ') === 0; });
+    return hit ? name.slice(hit.length + 1) : name;
+  }
   function initials(name) { return String(name || '?').replace(/[^A-Za-z\s'-]/g, '').trim().split(/\s+/).filter(Boolean).map(function (p) { return p[0]; }).slice(0, 2).join('').toUpperCase() || '?'; }
   function isAdmin() { return state.me && state.me.role === 'admin'; }
   function readSite() { try { return localStorage.getItem('ttc_site') || 'all'; } catch (e) { return 'all'; } }
@@ -123,7 +128,18 @@
     } catch (e) { /* keep last view; connection blips are common */ }
   }
 
-  function visibleSites() { return state.site === 'all' ? ['Wyken', 'Earlsdon'] : [state.site]; }
+  function visibleSites() { return state.site === 'all' ? SHOP_NAMES : [state.site]; }
+
+  async function loadConfig() {
+    var cfg = await api('/api/config');
+    SITES = {}; SHOP_NAMES = [];
+    cfg.shops.forEach(function (s) { SITES[s.name] = s; SHOP_NAMES.push(s.name); });
+    RULES = cfg.rules;
+    if (state.site !== 'all' && SHOP_NAMES.indexOf(state.site) < 0) { state.site = 'all'; saveSite('all'); }
+    $('siteSwitch').innerHTML = (SHOP_NAMES.length > 1 ? SHOP_NAMES : []).map(function (n) {
+      return '<button data-action="site" data-site="' + esc(n) + '">' + esc(n) + '</button>';
+    }).join('') + '<button data-action="site" data-site="all">' + (SHOP_NAMES.length === 2 ? 'Both' : 'All') + '</button>';
+  }
 
   function renderBoard() {
     document.querySelectorAll('#siteSwitch button').forEach(function (b) {
@@ -133,12 +149,12 @@
       var beds = state.rooms.filter(function (r) { return r.shop === site; });
       var c = { available: 0, occupied: 0 };
       beds.forEach(function (b) { c[b.status] = (c[b.status] || 0) + 1; });
-      var info = SITES[site];
+      var info = SITES[site] || {};
       return '<div class="site">' +
         '<div class="site-head"><h2>' + esc(site) + '</h2><div class="counts">' +
           '<span><i class="dot free"></i><b>' + c.available + '</b> free</span>' +
           '<span><i class="dot busy"></i><b>' + c.occupied + '</b> in use</span></div></div>' +
-        '<div class="site-info">' + esc(info.address) + ' · ' + esc(info.phone) + ' · ' + esc(info.hours) + '</div>' +
+        '<div class="site-info">' + [info.address, info.phone, info.hours].filter(Boolean).map(esc).join(' · ') + '</div>' +
         '<div class="beds">' + beds.map(bedTile).join('') + '</div></div>';
     }).join('');
     tick();
@@ -330,7 +346,7 @@
       '<label class="field"><span>Postcode</span><input type="text" name="postcode" value="' + esc(c.postcode) + '"></label>' +
       '<label class="field"><span>Date of birth</span><input type="date" name="dob" value="' + esc(c.dob) + '"></label>' +
       '<label class="field"><span>Home salon</span><select name="shop"><option value="">—</option>' +
-        ['Wyken', 'Earlsdon'].map(function (s) { return '<option' + (s === shop ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></label>' +
+        SHOP_NAMES.concat(shop && SHOP_NAMES.indexOf(shop) < 0 ? [shop] : []).map(function (s) { return '<option' + (s === shop ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') + '</select></label>' +
       '<label class="field"><span>Skin type</span><select name="skin_type"><option value="">Not recorded</option>' +
         Object.keys(SKIN).map(function (k) { return '<option value="' + k + '"' + (c.skin_type === k ? ' selected' : '') + '>' + esc(SKIN[k]) + '</option>'; }).join('') + '</select></label>' +
       (c.id ? '' :
@@ -416,7 +432,7 @@
     if (!p.id_checked_at && p.source === 'self') alerts += '<div class="alert warn">Signed up online – check photo ID and confirm the date of birth before the first session.</div>';
 
     var pkg = p.package_active ? 'Unlimited ' + esc(p.package_type) +
-      '<div class="muted small">15 min a day · ends ' + ukDate(p.package_expires) + '</div>' +
+      '<div class="muted small">' + RULES.package_daily_minutes + ' min a day · ends ' + ukDate(p.package_expires) + '</div>' +
       '<div class="small ' + (p.package_left_today ? 'ok-text' : 'error-text') + '">Today: ' + p.package_left_today + ' min left</div>' : '<span class="muted">None</span>';
     var canStart = canUseMinutes(p) || (p.package_active && p.package_left_today > 0);
 
@@ -477,7 +493,7 @@
             '<div class="p-price">' + money(p.price) + '</div>' +
             '<div class="p-cat">' + p.minutes + ' minutes added' + (p.note ? ' + free gift' : '') + '</div></button>';
         }
-        var sub = p.code === 'UNL_WEEK' ? '15 min a day · 7 days' : p.code === 'UNL_MONTH' ? '15 min a day · 1 month' : '';
+        var sub = p.category === 'unlimited' ? RULES.package_daily_minutes + ' min a day · ' + periodText(p) : '';
         return '<button class="product" data-action="buy" data-id="' + p.id + '"><div class="p-name">' + esc(p.name) + '</div><div class="p-price">' + money(p.price) + '</div>' +
           (sub ? '<div class="p-cat">' + sub + '</div>' : '') + '</button>';
       }).join('') + '</div>';
@@ -605,7 +621,7 @@
         '<small class="wait-hint">+ Waiting list</small></button>';
     }).join('') + '</div>';
     if (mode !== 'free') {
-      var sites = state.site === 'all' ? ['Wyken', 'Earlsdon'] : [state.site];
+      var sites = visibleSites();
       var none = mode === 'start' && !free.length;
       html += '<div class="wait-any' + (none ? ' emphasise' : '') + '">' +
         (none ? '<b>All beds are in use.</b> ' : '<span class="muted small">Any bed will do?</span> ') +
@@ -633,7 +649,7 @@
     var pay = '';
     if (!c.package_active && bal < 15 && canMins) {
       pay = '<div class="alert warn">' + esc(c.name) + ' has ' + balanceText(c) + '. If this session is longer they go into minus ' +
-        '(max -' + (c.max_owed_minutes || 30) + ') – up to <b>' + c.minutes_available + ' min</b> can be used now. The minus comes off their next purchase.</div>';
+        '(max -' + (c.max_owed_minutes != null ? c.max_owed_minutes : RULES.max_owed_minutes) + ') – up to <b>' + c.minutes_available + ' min</b> can be used now. The minus comes off their next purchase.</div>';
     }
     if (c.package_active && (pkgLeft > 0 || canMins)) {
       pay = '<div class="section-label">Pay with</div><div class="pay-choice">' +
@@ -646,7 +662,7 @@
       '<form data-form="use-minutes" data-customer="' + c.id + '">' + pay +
       '<div class="section-label">Minutes</div>' +
       '<div class="quick-mins">' + [3, 6, 9, 12, 15].map(function (q) { return '<button type="button" class="btn btn-sm btn-ghost" data-action="quick-min" data-min="' + q + '">' + q + ' min</button>'; }).join('') + '</div>' +
-      '<label class="field"><input type="number" name="minutes" min="1" max="30" required placeholder="Minutes"></label>' +
+      '<label class="field"><input type="number" name="minutes" min="1" max="' + RULES.max_session_minutes + '" required placeholder="Minutes"></label>' +
       '<div class="section-label">Bed <span class="muted small">– a free bed starts now; a bed in use adds them to its waiting list, ready to start with one press</span></div>' +
       bedPicker(roomId, 'start') +
       '<input type="hidden" name="room" value="' + (roomId || '') + '">' +
@@ -781,6 +797,135 @@
   }
 
   // ------------------------------------------------------------------ click actions
+  // ------------------------------------------------------------------ manager settings
+  function periodText(p) {
+    var n = p.period_count || (p.code === 'UNL_MONTH' ? 1 : 7), u = p.period_unit || (p.code === 'UNL_MONTH' ? 'month' : 'day');
+    if (u === 'day' && n === 7) return '7 days';
+    if (u === 'day' && n % 7 === 0) return (n / 7) + ' weeks';
+    return n + ' ' + u + (n === 1 ? '' : 's');
+  }
+  var CAT_LABEL = { offer: 'Special offer', session: 'Single session', package: 'Minute pack', unlimited: 'Unlimited package' };
+
+  async function openSettings(tab) {
+    var data;
+    try { data = await api('/api/settings'); } catch (e) { fail(e); return; }
+    state.settings = data; state.settingsTab = (typeof tab === 'string' && tab) || state.settingsTab || 'salons';
+    closeAllModals();
+    openModal('Settings', settingsBody(), { wide: true, noFocus: true });
+  }
+
+  function settingsBody() {
+    var d = state.settings, t = state.settingsTab;
+    var tabs = [['salons', 'Salons & hours'], ['beds', 'Beds'], ['prices', 'Prices & offers'], ['rules', 'Rules']];
+    var html = '<div class="settings-tabs">' + tabs.map(function (x) {
+      return '<button type="button" class="' + (x[0] === t ? 'active' : '') + '" data-action="settings-tab" data-tab="' + x[0] + '">' + x[1] + '</button>';
+    }).join('') + '</div><div class="settings-pane">';
+    if (t === 'salons') {
+      html += '<p class="muted mb">Name, address, phone number and opening hours show on the bed board, the customer page and printed sheets. ' +
+        'Renaming a salon updates all its old records too. Closing a salon hides it and its beds.</p>' +
+        d.shops.map(function (s) {
+          return '<form data-form="settings-shop" data-id="' + s.id + '" class="panel set-card' + (s.active ? '' : ' closed') + '">' +
+            '<div class="form-grid">' +
+            '<label class="field"><span>Salon name</span><input name="name" value="' + esc(s.name) + '" maxlength="40" required></label>' +
+            '<label class="field"><span>Phone</span><input name="phone" value="' + esc(s.phone || '') + '" maxlength="30"></label>' +
+            '<label class="field wide"><span>Address</span><input name="address" value="' + esc(s.address || '') + '" maxlength="120"></label>' +
+            '<label class="field wide"><span>Opening hours</span><input name="hours" value="' + esc(s.hours || '') + '" maxlength="120" placeholder="e.g. Mon–Fri 9–9 · Sat 9–7 · Sun 10–3"></label>' +
+            '</div><div class="form-actions start"><label class="check"><input type="checkbox" name="active"' + (s.active ? ' checked' : '') + '><span>Open</span></label>' +
+            '<button class="btn btn-sm" type="submit">Save ' + esc(s.name) + '</button></div><div class="error-text" data-error></div></form>';
+        }).join('') +
+        '<form data-form="settings-shop-new" class="panel set-card"><div class="section-label">Add a salon</div><div class="form-grid">' +
+        '<label class="field"><span>Salon name</span><input name="name" maxlength="40" required></label>' +
+        '<label class="field"><span>Phone</span><input name="phone" maxlength="30"></label>' +
+        '<label class="field wide"><span>Address</span><input name="address" maxlength="120"></label>' +
+        '<label class="field wide"><span>Opening hours</span><input name="hours" maxlength="120"></label></div>' +
+        '<p class="muted small">After adding it, add its beds on the Beds tab.</p>' +
+        '<div class="form-actions start"><button class="btn btn-sm" type="submit">Add salon</button></div><div class="error-text" data-error></div></form>';
+    } else if (t === 'beds') {
+      html += '<p class="muted mb">Rename beds, change their type, put them in order, add new ones or remove old ones. Old sessions keep the bed name they had.</p>' +
+        d.shops.filter(function (s) { return s.active; }).map(function (s) {
+          var beds = d.beds.filter(function (b) { return b.shop === s.name && b.active; });
+          return '<div class="panel set-card"><div class="section-label">' + esc(s.name) + ' – ' + beds.length + ' bed' + (beds.length === 1 ? '' : 's') + '</div>' +
+            '<table class="data set-table"><tbody>' + beds.map(function (b, i) {
+              return '<tr><td><form data-form="settings-bed" data-id="' + b.id + '" class="inline-form">' +
+                '<input name="label" value="' + esc(b.label) + '" maxlength="40" required aria-label="Bed name">' +
+                '<select name="type"><option' + (b.type === 'Stand-up' ? ' selected' : '') + '>Stand-up</option><option' + (b.type === 'Lay-down' ? ' selected' : '') + '>Lay-down</option></select>' +
+                '<button class="btn btn-sm btn-ghost" type="submit">Save</button></form></td>' +
+                '<td class="nowrap"><button class="link-btn" data-action="bed-move" data-id="' + b.id + '" data-dir="up"' + (i ? '' : ' disabled') + ' aria-label="Move up">↑</button> ' +
+                '<button class="link-btn" data-action="bed-move" data-id="' + b.id + '" data-dir="down"' + (i < beds.length - 1 ? '' : ' disabled') + ' aria-label="Move down">↓</button> ' +
+                '<button class="link-btn danger-text" data-action="bed-remove" data-id="' + b.id + '" data-name="' + esc(b.name) + '">Remove</button>' +
+                (b.status === 'occupied' ? ' <span class="tag warn">in use</span>' : '') + '</td></tr>';
+            }).join('') + '</tbody></table>' +
+            '<form data-form="settings-bed-new" data-shop="' + esc(s.name) + '" class="inline-form mt">' +
+            '<input name="label" placeholder="New bed, e.g. Stand-up 4" maxlength="40" required aria-label="New bed name">' +
+            '<select name="type"><option>Stand-up</option><option>Lay-down</option></select>' +
+            '<button class="btn btn-sm" type="submit">Add bed</button></form><div class="error-text" data-error></div></div>';
+        }).join('');
+    } else if (t === 'prices') {
+      var live = d.products.filter(function (p) { return !p.archived; });
+      html += '<p class="muted mb">Change any price, name or minutes, show or hide items (e.g. switch a special offer on or off), add new courses or offers, ' +
+        'and put them in order. Changes only affect new sales – past sales keep the price they were sold at.</p>' +
+        '<div class="scroll"><table class="data set-table prices"><thead><tr><th>Name</th><th>Type</th><th>Minutes / length</th><th>Price £</th><th>Shown</th><th>Staff note</th><th></th></tr></thead><tbody>' +
+        live.map(function (p, i) { return productRow(p, i, live.length); }).join('') + '</tbody></table></div>' +
+        '<form data-form="settings-product-new" class="panel set-card mt"><div class="section-label">Add a course or offer</div>' + productFields({ category: 'package', active: 1 }) +
+        '<div class="form-actions start"><button class="btn btn-sm" type="submit">Add</button></div><div class="error-text" data-error></div></form>';
+    } else {
+      var r = d.rules, info = d.rule_info;
+      html += '<p class="muted mb">These rules apply straight away to new sessions and sales. Minutes already bought keep the expiry date they were given.</p>' +
+        '<form data-form="settings-rules" class="panel set-card"><div class="form-grid">' +
+        Object.keys(info).map(function (k) {
+          return '<label class="field"><span>' + esc(info[k].label) + '</span><input type="number" name="' + k + '" min="' + info[k].min + '" max="' + info[k].max + '" value="' + r[k] + '" required>' +
+            '<small class="muted">' + info[k].min + '–' + info[k].max + ' · normally ' + info[k].default + '</small></label>';
+        }).join('') + '</div><div class="form-actions start"><button class="btn btn-sm" type="submit">Save rules</button></div><div class="error-text" data-error></div></form>' +
+        '<form data-form="wage-rate-settings" class="panel set-card"><div class="form-grid">' +
+        '<label class="field"><span>Staff pay per hour (£)</span><input type="number" name="rate" min="1" max="100" step="0.01" value="' + d.pay_rate.toFixed(2) + '" required>' +
+        '<small class="muted">Used for wages that aren\'t approved yet</small></label></div>' +
+        '<div class="form-actions start"><button class="btn btn-sm" type="submit">Save pay rate</button></div><div class="error-text" data-error></div></form>' +
+        '<p class="muted small">Other settings: staff logins (More → Staff accounts), email & SMS, backups and the backup email address are in the More menu.</p>';
+    }
+    return html + '</div>';
+  }
+
+  function productFields(p) {
+    var unl = p.category === 'unlimited';
+    return '<div class="form-grid">' +
+      '<label class="field"><span>Name</span><input name="name" value="' + esc(p.name || '') + '" maxlength="60" required></label>' +
+      '<label class="field"><span>Type</span><select name="category" data-product-cat>' + d_cats().map(function (c) {
+        return '<option value="' + c + '"' + (c === p.category ? ' selected' : '') + '>' + CAT_LABEL[c] + '</option>'; }).join('') + '</select></label>' +
+      '<label class="field" data-show="mins"' + (unl ? ' hidden' : '') + '><span>Minutes added</span><input type="number" name="minutes" min="1" max="1000" value="' + (p.minutes || '') + '"></label>' +
+      '<label class="field" data-show="period"' + (unl ? '' : ' hidden') + '><span>Lasts</span><span class="inline-form"><input type="number" name="period_count" min="1" max="366" value="' + (p.period_count || 7) + '">' +
+      '<select name="period_unit"><option value="day"' + (p.period_unit !== 'month' ? ' selected' : '') + '>days</option><option value="month"' + (p.period_unit === 'month' ? ' selected' : '') + '>months</option></select></span></label>' +
+      '<label class="field"><span>Price £</span><input type="number" name="price" min="0" max="1000" step="0.01" value="' + (p.price != null ? Number(p.price).toFixed(2) : '') + '" required></label>' +
+      '<label class="field wide"><span>Note for staff (e.g. free gift)</span><input name="note" value="' + esc(p.note || '') + '" maxlength="200"></label>' +
+      '<label class="check"><input type="checkbox" name="active"' + (p.active ? ' checked' : '') + '><span>Shown to staff</span></label></div>';
+  }
+  function d_cats() { return (state.settings && state.settings.categories) || ['session', 'package', 'offer', 'unlimited']; }
+
+  function productRow(p, i, n) {
+    var len = p.category === 'unlimited' ? RULES.package_daily_minutes + ' min a day · ' + periodText(p) : p.minutes + ' min';
+    return '<tr' + (p.active ? '' : ' class="muted-row"') + '><td><b>' + esc(p.name) + '</b></td><td>' + CAT_LABEL[p.category] + '</td><td>' + esc(len) + '</td>' +
+      '<td class="num">' + money(p.price) + '</td><td>' + (p.active ? '<span class="tag ok">Shown</span>' : '<span class="tag muted">Hidden</span>') + '</td>' +
+      '<td class="small muted">' + esc(p.note || '') + '</td><td class="nowrap">' +
+      '<button class="link-btn" data-action="product-move" data-id="' + p.id + '" data-dir="up"' + (i ? '' : ' disabled') + ' aria-label="Move up">↑</button> ' +
+      '<button class="link-btn" data-action="product-move" data-id="' + p.id + '" data-dir="down"' + (i < n - 1 ? '' : ' disabled') + ' aria-label="Move down">↓</button> ' +
+      '<button class="link-btn" data-action="product-edit" data-id="' + p.id + '">Edit</button> ' +
+      '<button class="link-btn danger-text" data-action="product-remove" data-id="' + p.id + '" data-name="' + esc(p.name) + '">Remove</button></td></tr>';
+  }
+
+  function productPayload(f) {
+    return { name: f.name.value, category: f.category.value, minutes: Number(f.minutes.value) || 0, price: Number(f.price.value),
+             note: f.note.value, active: f.active.checked, period_unit: f.period_unit.value, period_count: Number(f.period_count.value) || null };
+  }
+
+  async function settingsChanged(msg) {
+    toast(msg);
+    try { await loadConfig(); } catch (e) { /* ignore */ }
+    try { state.products = await api('/api/products'); } catch (e) { /* ignore */ }
+    loadRooms(true);
+    var keep = state.settingsTab, scroll = (topModal() && topModal().querySelector('.modal-body')) ? topModal().querySelector('.modal-body').scrollTop : 0;
+    await openSettings(keep);
+    var mb = topModal() && topModal().querySelector('.modal-body'); if (mb) mb.scrollTop = scroll;
+  }
+
   // ------------------------------------------------------------------ wages (managers only)
   var DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -922,7 +1067,7 @@
     openModal(ts.shop + ' – week ' + weekLabel(ts.week_start),
       (locked ? '<div class="alert ok-alert mb">Approved by ' + esc(ts.approved_by || '') + '. Unlock to make changes.</div>' :
         (ts.read_by_ai ? '<div class="alert warn mb">Read from the photo – check every line against the sheet before approving.' +
-          (unsure ? ' <b>' + unsure + ' entr' + (unsure === 1 ? 'y' : 'ies') + ' were hard to read</b> (highlighted).' : '') +
+          (unsure ? ' <b>' + unsure + (unsure === 1 ? ' entry was' : ' entries were') + ' hard to read</b> (highlighted).' : '') +
           (ts.ai_notes ? '<div class="small mt">' + esc(ts.ai_notes) + '</div>' : '') + '</div>' : '')) +
       '<div class="wage-edit"><div class="wage-photo-box">' + photo + '</div><div class="wage-grid-box">' +
       '<div class="scroll"><table class="data wage-grid"><thead><tr><th>Name</th>' + DAYS.map(function (d) { return '<th>' + d + '</th>'; }).join('') +
@@ -1037,7 +1182,7 @@
     try { products = await api('/api/products'); } catch (e) { /* use none */ }
     state.offlineProducts = products.filter(function (p) { return p.active !== 0; });
     state.offlineLines = [];
-    var salon = shopForNew() || 'Wyken';
+    var salon = shopForNew() || SHOP_NAMES[0];
     openModal('Catch up after an outage',
       '<p class="muted mb">Enter what was written on the offline <b>Session log</b> and <b>Sales log</b>. Each line keeps its real date and time and doesn\'t use a bed. ' +
       'The system remembers every line it enters, so nothing can go in twice – that replaces the "Entered in system" tick.</p>' +
@@ -1051,12 +1196,12 @@
       '<div class="form-grid">' +
       '<label class="field"><span>Date</span><input type="date" name="date" value="' + isoDate(new Date()) + '" max="' + isoDate(new Date()) + '" required></label>' +
       '<label class="field"><span>Time</span><input type="time" name="time" value="12:00"></label>' +
-      '<label class="field"><span>Salon</span><select name="salon"><option' + (salon === 'Wyken' ? ' selected' : '') + '>Wyken</option><option' + (salon === 'Earlsdon' ? ' selected' : '') + '>Earlsdon</option></select></label>' +
+      '<label class="field"><span>Salon</span><select name="salon">' + SHOP_NAMES.map(function (n) { return '<option' + (n === salon ? ' selected' : '') + '>' + esc(n) + '</option>'; }).join('') + '</select></label>' +
       '<label class="field"><span>Customer</span><input type="search" data-offline-cust placeholder="Name, phone or customer no." autocomplete="off"><input type="hidden" name="customer_id"></label>' +
       '</div><div data-offline-cust-results class="offline-cust-results"></div>' +
       '<div class="form-grid" data-for="session">' +
       '<label class="field"><span>Bed</span><select name="bed">' + bedOptions(salon) + '</select></label>' +
-      '<label class="field"><span>Minutes</span><input type="number" name="minutes" min="1" max="30" placeholder="e.g. 9"></label>' +
+      '<label class="field"><span>Minutes</span><input type="number" name="minutes" min="1" max="' + RULES.max_session_minutes + '" placeholder="e.g. 9"></label>' +
       '<label class="field"><span>Paid with</span><select name="paid_with"><option value="">Work it out</option><option value="minutes">Minutes</option><option value="package">Package</option></select></label>' +
       '</div>' +
       '<div class="form-grid hidden" data-for="sale">' +
@@ -1246,6 +1391,28 @@
     'shortcut': function () { openShortcut(); },
     'catch-up': function () { openCatchUp(); },
     wages: function () { openWages(); },
+    settings: function () { state.settingsTab = 'salons'; openSettings(); },
+    'settings-tab': function (el) { state.settingsTab = el.dataset.tab; topModal().querySelector('.modal-body').innerHTML = settingsBody(); },
+    'bed-move': async function (el) {
+      try { await api('/api/settings/beds/' + el.dataset.id + '/move?direction=' + el.dataset.dir, { method: 'POST' }); settingsChanged('Bed order saved'); } catch (e) { fail(e); }
+    },
+    'bed-remove': async function (el) {
+      if (!await confirmBox('Remove bed', 'Remove <b>' + esc(el.dataset.name) + '</b> from the bed board? Its past sessions are kept.', 'Remove', true)) return;
+      try { await api('/api/settings/beds/' + el.dataset.id, { method: 'DELETE' }); settingsChanged('Bed removed'); } catch (e) { fail(e); }
+    },
+    'product-move': async function (el) {
+      try { await api('/api/settings/products/' + el.dataset.id + '/move?direction=' + el.dataset.dir, { method: 'POST' }); settingsChanged('Order saved'); } catch (e) { fail(e); }
+    },
+    'product-edit': function (el) {
+      var p = state.settings.products.find(function (x) { return x.id === Number(el.dataset.id); });
+      openModal('Edit ' + p.name, '<form data-form="settings-product" data-id="' + p.id + '">' + productFields(p) +
+        '<p class="muted small">Only new sales use the changes. Customers keep what they already bought.</p>' +
+        '<div class="form-actions"><button class="btn" type="submit">Save</button></div><div class="error-text" data-error></div></form>');
+    },
+    'product-remove': async function (el) {
+      if (!await confirmBox('Remove from price list', 'Remove <b>' + esc(el.dataset.name) + '</b>? Past sales of it are kept. (To switch an offer off for now, untick "Shown" instead.)', 'Remove', true)) return;
+      try { await api('/api/settings/products/' + el.dataset.id, { method: 'DELETE' }); settingsChanged('Removed from the price list'); } catch (e) { fail(e); }
+    },
     'wage-week': function (el) { openWages(el.dataset.week); },
     'wage-open': async function (el) {
       var ts = state.wages.timesheets.find(function (t) { return t.id === Number(el.dataset.id); });
@@ -1540,6 +1707,40 @@
       toast('Pay rate saved');
       openWages(state.wages.week_start);
     },
+    'settings-shop': async function (f) {
+      await api('/api/settings/shops/' + f.dataset.id, { method: 'PUT', body: { name: f.name.value, address: f.address.value, phone: f.phone.value, hours: f.hours.value, active: f.active.checked } });
+      settingsChanged('Salon saved');
+    },
+    'settings-shop-new': async function (f) {
+      await api('/api/settings/shops', { body: { name: f.name.value, address: f.address.value, phone: f.phone.value, hours: f.hours.value, active: true } });
+      settingsChanged(f.name.value + ' added – now add its beds');
+    },
+    'settings-bed': async function (f) {
+      await api('/api/settings/beds/' + f.dataset.id, { method: 'PUT', body: { label: f.label.value, type: f.type.value } });
+      settingsChanged('Bed saved');
+    },
+    'settings-bed-new': async function (f) {
+      await api('/api/settings/beds', { body: { shop: f.dataset.shop, label: f.label.value, type: f.type.value } });
+      settingsChanged('Bed added');
+    },
+    'settings-product': async function (f) {
+      await api('/api/settings/products/' + f.dataset.id, { method: 'PUT', body: productPayload(f) });
+      closeModal(); settingsChanged('Price list saved');
+    },
+    'settings-product-new': async function (f) {
+      await api('/api/settings/products', { body: productPayload(f) });
+      settingsChanged(f.name.value + ' added to the price list');
+    },
+    'settings-rules': async function (f) {
+      var body = {};
+      ['max_owed_minutes', 'package_daily_minutes', 'minutes_valid_months', 'max_session_minutes'].forEach(function (k) { body[k] = Number(f[k].value); });
+      await api('/api/settings/rules', { method: 'PUT', body: body });
+      settingsChanged('Rules saved');
+    },
+    'wage-rate-settings': async function (f) {
+      await api('/api/wages-rate/set', { method: 'PUT', body: { rate: Number(f.rate.value) } });
+      settingsChanged('Pay rate saved');
+    },
     'offline-check': async function (f) {
       var fd = new FormData();
       fd.append('file', f.file.files[0]);
@@ -1654,6 +1855,11 @@
   });
 
   document.addEventListener('change', function (e) {
+    if (e.target.matches('[data-product-cat]')) {
+      var pf = e.target.closest('form'), unl = e.target.value === 'unlimited';
+      pf.querySelector('[data-show=mins]').hidden = unl; pf.querySelector('[data-show=period]').hidden = !unl;
+      return;
+    }
     if (e.target.matches('[data-wage-photo]')) {
       var file = e.target.files[0], shop = e.target.dataset.wagePhoto;
       e.target.value = '';
@@ -1706,6 +1912,7 @@
     $('userInitial').textContent = initials(state.me.display_name);
     $('userRole').textContent = isAdmin() ? 'Manager' : 'Staff';
     document.querySelectorAll('.admin-only').forEach(function (el) { el.classList.toggle('hidden', !isAdmin()); });
+    try { await loadConfig(); } catch (e) { /* keep defaults */ }
     renderBoard();
     showOfflineReminder();
     try { state.products = await api('/api/products'); } catch (e) { /* ignore */ }

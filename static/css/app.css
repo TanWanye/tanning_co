@@ -56,7 +56,7 @@ a { color: var(--brand); }
 /* ---------- Forms ---------- */
 label.field { display: block; margin-bottom: 12px; }
 label.field > span { display: block; font-size: .82rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
-input[type=text], input[type=search], input[type=tel], input[type=email], input[type=password],
+input:not([type]), input[type=text], input[type=search], input[type=tel], input[type=email], input[type=password],
 input[type=number], input[type=date], input[type=time], select, textarea {
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--bg); color: var(--text);
@@ -354,3 +354,19 @@ table.data th { color: var(--muted); font-weight: 600; font-size: .78rem; text-t
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 900px) { .wage-edit { grid-template-columns: 1fr; } }
 .modal.wide:has(.wage-edit) { max-width: 1260px; }
+
+/* ---------- Manager settings ---------- */
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.settings-tabs button { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: 7px 14px; cursor: pointer; font: inherit; }
+.settings-tabs button.active { background: var(--brand); color: #1c1612; border-color: var(--brand); font-weight: 600; }
+.set-card { margin-bottom: 12px; }
+.set-card.closed { opacity: .65; }
+.set-card .field.wide { grid-column: 1 / -1; }
+.inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.inline-form input:not([type=checkbox]), .inline-form select { width: auto; flex: 1 1 140px; min-width: 0; }
+.set-table td { vertical-align: middle; }
+.set-table .muted-row td { opacity: .6; }
+.danger-text { color: var(--danger) !important; }
+.link-btn[disabled] { opacity: .3; cursor: default; }
+
+[hidden] { display: none !important; }
