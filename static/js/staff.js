@@ -312,7 +312,7 @@
   function customerResult(c) {
     return '<button class="result" data-action="open-customer" data-id="' + c.id + '">' +
       '<span><span class="r-name">' + esc(c.name) + '</span><br><span class="r-meta">#' + esc(c.customer_number || c.id) + ' · ' + esc(c.phone) +
-      (c.shop ? ' · ' + esc(c.shop) : '') + '</span></span>' +
+      (c.postcode ? ' · ' + esc(c.postcode) : '') + (c.shop ? ' · ' + esc(c.shop) : '') + '</span></span>' +
       '<span class="r-mins' + ((c.remaining_minutes || 0) < 0 ? ' owed-text' : '') + '">' + (c.remaining_minutes || 0) + ' min</span></button>';
   }
 
@@ -684,7 +684,7 @@
     var r = state.rooms.find(function (x) { return x.id === roomId; });
     state.pendingBed = roomId;
     openModal('Start session – ' + (r ? r.name : 'bed'),
-      '<label class="field"><span>Find the customer</span><input type="search" data-bed-search placeholder="Name, phone or customer number" autocomplete="off"></label>' +
+      '<label class="field"><span>Find the customer</span><input type="search" data-bed-search placeholder="Name, phone, postcode or customer no." autocomplete="off"></label>' +
       '<div data-bed-results class="scroll"></div>' +
       '<div class="form-actions"><button class="btn btn-ghost" data-action="new-customer">+ New customer</button></div>');
   }
@@ -1197,7 +1197,7 @@
       '<label class="field"><span>Date</span><input type="date" name="date" value="' + isoDate(new Date()) + '" max="' + isoDate(new Date()) + '" required></label>' +
       '<label class="field"><span>Time</span><input type="time" name="time" value="12:00"></label>' +
       '<label class="field"><span>Salon</span><select name="salon">' + SHOP_NAMES.map(function (n) { return '<option' + (n === salon ? ' selected' : '') + '>' + esc(n) + '</option>'; }).join('') + '</select></label>' +
-      '<label class="field"><span>Customer</span><input type="search" data-offline-cust placeholder="Name, phone or customer no." autocomplete="off"><input type="hidden" name="customer_id"></label>' +
+      '<label class="field"><span>Customer</span><input type="search" data-offline-cust placeholder="Name, phone, postcode or customer no." autocomplete="off"><input type="hidden" name="customer_id"></label>' +
       '</div><div data-offline-cust-results class="offline-cust-results"></div>' +
       '<div class="form-grid" data-for="session">' +
       '<label class="field"><span>Bed</span><select name="bed">' + bedOptions(salon) + '</select></label>' +
@@ -1273,7 +1273,11 @@
 
   async function openShortcut() {
     var link = location.origin + '/login';
-    try { link = (await api('/api/shortcut-link')).url; } catch (e) { /* use this page's address */ }
+    state.customerLink = location.origin + '/customer';
+    try {
+      var links = await api('/api/shortcut-link');
+      link = links.url; state.customerLink = links.customer_url || state.customerLink;
+    } catch (e) { /* use this page's address */ }
     state.shortcutLink = link;
     var ua = navigator.userAgent;
     var ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -1295,7 +1299,7 @@
     }
     var mail = 'mailto:?subject=' + encodeURIComponent('The Tanning Co. staff system') +
       '&body=' + encodeURIComponent('Here is the link to the staff system:\n' + link + '\n\nSign in with your own username and password.');
-    openModal('Desktop shortcut & link',
+    openModal('Desktop shortcuts & links',
       '<div class="shortcut">' +
       '<div class="section-label">This computer</div>' + install +
       '<div class="section-label mt">Share with the team</div>' +
@@ -1308,6 +1312,20 @@
       '<a class="btn btn-ghost" href="/api/shortcut/windows" download>Windows shortcut file</a>' +
       '<a class="btn btn-ghost" href="/api/shortcut/mac" download>Mac shortcut file</a></div>' +
       '<p class="muted small mt">Shortcut files: save to the desktop, or send to someone to save on theirs. Double-click to open the sign-in page.</p>' +
+      '<div class="section-label mt">Customer login – salon PC or iPad</div>' +
+      '<p class="muted small mb">Puts a <b>Customer Login</b> icon on the shop PC or iPad so customers can check their minutes, expiry dates and package. ' +
+      'It opens on "Check my minutes" and logs the customer out by itself after a minute, so the next person never sees their account.</p>' +
+      '<div class="form-actions start">' +
+      '<a class="btn" href="/customer?shop=1&amp;setup=1" target="_blank" rel="noopener">Set up this ' + (ios ? 'iPad' : 'device') + '</a>' +
+      '<a class="btn btn-ghost" href="/api/shortcut/windows?for=customer" download>PC shortcut file</a>' +
+      '<a class="btn btn-ghost" href="/api/shortcut/mac?for=customer" download>Mac shortcut file</a></div>' +
+      '<ul class="muted small mt steps">' +
+      '<li><b>iPad:</b> on the iPad, open this window and tap <b>Set up this iPad</b>. In Safari tap <b>Share</b> → <b>Add to Home Screen</b> → <b>Add</b>.</li>' +
+      '<li><b>PC:</b> tap <b>Set up this device</b> on the shop PC and press <b>Install</b> (Chrome or Edge) – it opens in its own window. Or save the <b>PC shortcut file</b> to the desktop.</li></ul>' +
+      '<div class="section-label mt">Customers\u2019 own phones</div>' +
+      '<p class="muted small mb">Send customers this link (or put it on a poster or your website) so they can sign up and check their minutes at home.</p>' +
+      '<div class="copy-row"><input type="text" readonly value="' + esc(state.customerLink) + '" aria-label="Customer link" data-customer-link>' +
+      '<button class="btn" data-action="copy-customer-link">Copy link</button></div>' +
       '</div>');
   }
 
@@ -1511,6 +1529,12 @@
       try { await navigator.clipboard.writeText(state.shortcutLink); }
       catch (e) { inp.select(); document.execCommand('copy'); }
       toast('Link copied');
+    },
+    'copy-customer-link': async function () {
+      var inp = topModal().querySelector('[data-customer-link]');
+      try { await navigator.clipboard.writeText(state.customerLink); }
+      catch (e) { inp.select(); document.execCommand('copy'); }
+      toast('Customer link copied');
     },
     'share-link': async function () {
       try { await navigator.share({ title: 'The Tanning Co. staff system', text: 'Sign in with your own login', url: state.shortcutLink }); }

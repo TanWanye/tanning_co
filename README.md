@@ -130,7 +130,7 @@ to choose the model (default `claude-sonnet-5-5`). The photo is sent to Anthropi
 
 ## Desktop shortcut and sharing the link
 
-**More → Desktop shortcut & link** (everyone signed in):
+**More → Desktop shortcuts & links** (everyone signed in):
 * **Install on this computer** (Chrome / Edge) adds a Tanning Co. icon to the desktop and start menu that opens
   the system in its own window. Where the button isn't offered, the window shows the browser's own steps
   (iPhone/iPad: Share → Add to Home Screen).
@@ -139,6 +139,22 @@ to choose the model (default `claude-sonnet-5-5`). The photo is sent to Anthropi
 * The link only opens the sign-in page and holds no login details. Everyone signs in with their own
   account: managers get manager options, staff get staff options.
 * Optional: set `PUBLIC_URL` (e.g. a custom domain) in Render to choose the address used in links.
+
+### Customer login on the salon PC or iPad
+The same window has a **Customer login – salon PC or iPad** section:
+* **Set up this device** opens the customer page in salon mode (`/customer?shop=1`) with set-up steps:
+  iPad – Safari → Share → Add to Home Screen; PC – press **Install** (Chrome / Edge).
+  This puts a **Customer Login** icon on the device.
+* **PC / Mac shortcut file** – a desktop shortcut to the same page, if you'd rather not install it.
+* Salon mode opens on **Check my minutes**, never keeps a previous customer signed in, doesn't let the
+  browser save numbers or PINs, and logs the customer out after 60 seconds without a tap (with a countdown).
+  An unfinished sign-up form is cleared after 3 minutes.
+* **Customers' own phones** – copy the plain `/customer` link to send out or put on a poster.
+
+## Finding customers
+The search box finds customers by **name, mobile number, postcode, email or customer number**.
+Postcodes and phone numbers work with or without spaces, and you can combine them – every word you type
+has to match, e.g. `CV5 6NG 07700 900213`, `Smith CV2` or `CV5` for everyone in that area.
 
 ## Courses, special offers and the waiting list
 

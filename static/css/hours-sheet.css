@@ -18,13 +18,16 @@ body { margin: 0; font-family: Arial, Helvetica, sans-serif; color: #111; backgr
 .brand .sub { font-size: 8.5pt; color: #666; letter-spacing: 1.5px; text-transform: uppercase; }
 h1 { font-size: 19pt; margin: 0; letter-spacing: .3px; }
 
-.meta { display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; margin: 3mm 0 2mm; }
+.meta { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 4mm; margin: 3mm 0 2mm; }
+.salon { flex-wrap: wrap; row-gap: 1.5mm; column-gap: 3.5mm; }
+.salon.many .tick { font-size: 10.5pt; }
+.week { flex-wrap: wrap; row-gap: 1mm; }
 .box { border: 1.5px solid #1c1612; border-radius: 2mm; padding: 2.5mm 3mm; display: flex; align-items: center; gap: 4mm; min-height: 12mm; }
 .lbl { font-size: 8pt; font-weight: bold; text-transform: uppercase; letter-spacing: .8px; color: #444; }
 .tick { font-size: 13pt; font-weight: bold; display: inline-flex; align-items: center; gap: 2mm; }
 .tick i { width: 5mm; height: 5mm; border: 1.6px solid #1c1612; border-radius: 1mm; display: inline-block; position: relative; }
 .tick.on i::after { content: ""; position: absolute; left: 1.4mm; top: .2mm; width: 1.4mm; height: 3mm; border: solid #1c1612; border-width: 0 .7mm .7mm 0; transform: rotate(45deg); }
-.week .val { font-size: 13pt; font-weight: bold; letter-spacing: 1px; white-space: nowrap; }
+.week .val { font-size: 12.5pt; font-weight: bold; letter-spacing: 1px; white-space: nowrap; }
 .week .lbl { white-space: nowrap; }
 
 .how { font-size: 8.6pt; margin: 0 0 2.5mm; line-height: 1.35; color: #222; }

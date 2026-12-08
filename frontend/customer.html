@@ -6,12 +6,25 @@
 <meta name="theme-color" content="#fff7ef">
 <meta name="robots" content="noindex, nofollow">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" id="manifestLink" href="/customer.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" id="appTitle" content="Tanning Co.">
 <title>The Tanning Co. Coventry</title>
-<link rel="stylesheet" href="/static/css/customer.css?v=20261205b">
+<link rel="stylesheet" href="/static/css/customer.css?v=20261208a">
 </head>
 <body>
 <main class="wrap">
   <div class="brand"><span class="sun"></span>The Tanning Co.<small>Coventry</small></div>
+
+  <!-- Only shown when staff open the set-up link on the salon PC / iPad -->
+  <section id="setupBar" class="card setup hidden" aria-live="polite">
+    <h2>Set up the customer login on this device</h2>
+    <div id="setupHow"></div>
+    <p class="hint">Customers will see this page open on <b>Check my minutes</b>. After a minute without a tap it logs them out by itself.</p>
+    <button class="btn btn-ghost" type="button" id="setupDone">Finished – hide this</button>
+  </section>
 
   <div class="tabs" id="tabs" role="tablist">
     <button class="active" data-tab="signup" role="tab">Sign up</button>
@@ -137,6 +150,7 @@
       <h2>Recent purchases</h2>
       <div id="accHistory"></div>
     </div>
+    <p class="hint center hidden" id="idleNote"></p>
     <button class="btn btn-ghost" id="logoutBtn">Log out</button>
   </section>
 
@@ -145,6 +159,6 @@
     <div><b>Earlsdon</b> · 116 Albany Rd, CV5 6NG · <a href="tel:02476674922">024 7667 4922</a></div>
   </footer>
 </main>
-<script src="/static/js/customer.js?v=20261205b"></script>
+<script src="/static/js/customer.js?v=20261208a"></script>
 </body>
 </html>

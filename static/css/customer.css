@@ -102,3 +102,11 @@ input:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px r
 .expiry-note { margin-top: 10px; display: inline-block; background: #fff1e6; color: #8a3b0a; border-radius: 999px; padding: 4px 12px; font-size: .86rem; font-weight: 600; }
 
 .owed-note { background: #fde2e2; color: #9b1c1c; }
+
+/* Set-up helper for the salon PC / iPad */
+.setup { border: 2px dashed var(--brand); background: #fffaf4; }
+.setup ol { margin: 6px 0 12px 20px; }
+.setup li { margin-bottom: 6px; }
+.setup .btn { margin-top: 8px; }
+.setup .ok { color: var(--ok); font-weight: 650; margin-bottom: 10px; }
+#idleNote { margin: 0 0 10px; }

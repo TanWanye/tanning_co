@@ -31,6 +31,7 @@
       if (!salons.length) return;
       var esc = function (v) { var d = document.createElement('span'); d.textContent = v; return d.innerHTML; };
       form.shop.innerHTML = '<option value="">Blank</option>' + salons.map(function (x) { return '<option>' + esc(x.name) + '</option>'; }).join('');
+      document.getElementById('salonTicks').classList.toggle('many', salons.length > 2);
       document.getElementById('salonTicks').innerHTML = '<span class="lbl">Salon</span>' + salons.map(function (x) {
         return '<span class="tick" data-shop="' + esc(x.name) + '"><i></i> ' + esc(x.name) + '</span>'; }).join('');
     } catch (e) { /* keep the built-in list */ }

@@ -146,6 +146,7 @@
     try {
       await post('/api/customer/login', { phone: f.phone.value.trim(), pin: f.pin.value });
       f.pin.value = '';
+      if (salon) f.phone.value = '';
       await loadAccount();
     } catch (ex) {
       err.textContent = ex.message;
@@ -180,7 +181,104 @@
     } catch (err) { /* keep the built-in list */ }
   })();
 
-  // Already logged in (within the last 30 minutes)?
-  loadAccount().catch(function () {});
-  if (location.hash === '#login') show('login');
+  // ---- Salon PC / iPad ("?shop=1"): opens on Check my minutes and logs out by itself
+  var params = new URLSearchParams(location.search);
+  var salon = params.get('shop') === '1';
+  if (salon) {
+    $('manifestLink').setAttribute('href', '/customer.webmanifest?shop=1');
+    $('appTitle').setAttribute('content', 'Customer Login');
+    document.title = 'Customer login | The Tanning Co.';
+    // Don't let a shared computer offer to save someone's number or PIN
+    ['phone', 'pin'].forEach(function (n) { $('loginForm')[n].setAttribute('autocomplete', 'off'); });
+  }
+
+  var ACCOUNT_IDLE = 60, DONE_IDLE = 45, FORM_IDLE = 180;
+  var lastActive = Date.now();
+  function touched() { lastActive = Date.now(); }
+  ['pointerdown', 'keydown', 'input', 'scroll', 'touchstart'].forEach(function (ev) {
+    window.addEventListener(ev, touched, { passive: true, capture: true });
+  });
+  function visible(id) { return !$(id).classList.contains('hidden'); }
+  function formHasData(f) {
+    return Array.prototype.some.call(f.elements, function (el) {
+      return (el.type === 'checkbox' || el.type === 'radio') ? el.checked : (el.value && el.type !== 'hidden' && el.type !== 'submit' && el.name !== 'website');
+    });
+  }
+  async function salonReset(message) {
+    try { await post('/api/customer/logout'); } catch (e) { /* ignore */ }
+    form.reset(); $('loginForm').reset();
+    $('skin1Notice').classList.add('hidden');
+    $('signupError').textContent = ''; $('loginError').textContent = message || '';
+    $('accHistory').innerHTML = '';
+    show('login');
+  }
+  if (salon) {
+    setInterval(function () {
+      var idle = (Date.now() - lastActive) / 1000;
+      if (visible('account')) {
+        var left = Math.max(0, Math.ceil(ACCOUNT_IDLE - idle));
+        $('idleNote').textContent = 'For your privacy you\u2019ll be logged out in ' + left + ' second' + (left === 1 ? '' : 's') + '. Tap anywhere for more time.';
+        $('idleNote').classList.remove('hidden');
+        if (idle >= ACCOUNT_IDLE) salonReset();
+      } else if (visible('done') && idle >= DONE_IDLE) {
+        salonReset();
+      } else if (idle >= FORM_IDLE && (formHasData(form) || formHasData($('loginForm')))) {
+        salonReset();
+      }
+    }, 1000);
+    $('logoutBtn').textContent = 'Done \u2013 log out';
+  }
+
+  // ---- Set-up helper (staff open /customer?shop=1&setup=1 on the shop PC or iPad)
+  var installPrompt = null;
+  window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installPrompt = e; if (setupShown) renderSetup(); });
+  window.addEventListener('appinstalled', function () { installPrompt = null; if (setupShown) renderSetup(true); });
+  var setupShown = salon && params.get('setup') === '1';
+  function renderSetup(justInstalled) {
+    var ua = navigator.userAgent;
+    var ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+    var how;
+    if (justInstalled || standalone) {
+      how = '<p class="ok">Done – there\u2019s now a <b>Customer Login</b> icon on this device.</p>';
+    } else if (ios) {
+      how = '<ol><li>Make sure this page is open in <b>Safari</b>.</li>' +
+        '<li>Tap the <b>Share</b> button (the square with the arrow, top right).</li>' +
+        '<li>Tap <b>Add to Home Screen</b>, then <b>Add</b>.</li></ol>' +
+        '<p class="hint">Tip: for a shop iPad, Settings → Accessibility → Guided Access keeps customers in this page.</p>';
+    } else if (installPrompt) {
+      how = '<p>Press <b>Install</b> to put a <b>Customer Login</b> icon on the desktop and start menu. It opens in its own window.</p>' +
+        '<button class="btn" type="button" id="installBtn">Install</button>';
+    } else if (/Edg\//.test(ua)) {
+      how = '<ol><li>Open the <b>\u2026</b> menu (top right).</li><li>Choose <b>Apps</b> → <b>Install this site as an app</b>.</li><li>Tick <b>Create desktop shortcut</b> if it asks.</li></ol>';
+    } else if (/Chrome\//.test(ua)) {
+      how = '<ol><li>Click the install icon at the right of the address bar,</li><li>or open the <b>\u22ee</b> menu → <b>Cast, save and share</b> → <b>Install page as app</b>.</li></ol>';
+    } else {
+      how = '<p>This browser can\u2019t install pages as apps. Use the <b>PC shortcut file</b> from the staff system instead, or open this page in Chrome or Edge.</p>';
+    }
+    $('setupHow').innerHTML = how;
+    var btn = $('installBtn');
+    if (btn) btn.addEventListener('click', async function () {
+      installPrompt.prompt();
+      var choice = await installPrompt.userChoice;
+      installPrompt = null;
+      renderSetup(choice && choice.outcome === 'accepted');
+    });
+    $('setupBar').classList.remove('hidden');
+  }
+  $('setupDone').addEventListener('click', function () {
+    setupShown = false;
+    $('setupBar').classList.add('hidden');
+    history.replaceState(null, '', '/customer?shop=1');
+  });
+
+  if (salon) {
+    // Never pick up someone else's session on a shared device
+    salonReset();
+    if (setupShown) renderSetup();
+  } else {
+    // Already logged in (within the last 30 minutes)?
+    loadAccount().catch(function () {});
+    if (location.hash === '#login') show('login');
+  }
 })();

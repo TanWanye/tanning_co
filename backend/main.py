@@ -745,7 +745,7 @@ init_db()
 # Access control middleware - every /api route is closed unless listed here
 # ---------------------------------------------------------------------------
 PUBLIC_PATHS = {
-    "/login", "/customer", "/robots.txt", "/healthz", "/unsubscribe", "/favicon.ico", "/manifest.webmanifest",
+    "/login", "/customer", "/robots.txt", "/healthz", "/unsubscribe", "/favicon.ico", "/manifest.webmanifest", "/customer.webmanifest",
     "/api/auth/login", "/api/auth/status", "/api/public/salons",
     "/api/public/register",
     "/api/customer/login", "/api/customer/logout", "/api/customer/me", "/api/customer/my-history",
@@ -1132,18 +1132,67 @@ def get_rooms():
     return out
 
 
+UK_POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b", re.I)
+PHONE_RUN_RE = re.compile(r"\+?\d[\d\s\-()]{3,}\d")
+
+
+def customer_search_terms(q: str) -> list:
+    """Split a search into terms. A full postcode ("CV2 3NQ") or a phone number typed with
+    spaces ("07700 900 213", "+44 7700 900213") stays as one term, so staff can type a
+    postcode and/or phone number (and/or a name) in any order."""
+    terms = []
+
+    def take_postcode(m):
+        terms.append(("postcode", (m.group(1) + m.group(2)).upper()))
+        return " "
+
+    def take_phone(m):
+        digits = normalise_phone(m.group(0))
+        if len(digits) < 5:
+            return m.group(0)
+        terms.append(("phone", digits))
+        return " "
+
+    q = UK_POSTCODE_RE.sub(take_postcode, q)
+    q = PHONE_RUN_RE.sub(take_phone, q)
+    terms += [("word", w) for w in q.split() if w.strip("#")]
+    return terms
+
+
 @app.get("/api/customers")
 def search_customers(q: str = ""):
+    """Find customers by name, phone number, postcode, email or customer number.
+    Every term typed has to match, e.g. "CV2 3NQ 07700" or "Freya CV5"."""
     with db() as conn:
         expire_due(conn)
-        q = q.strip()
+        q = q.strip()[:120]
         if q:
-            like = f"%{q}%"
-            digits = normalise_phone(q)
+            pc = "REPLACE(UPPER(COALESCE(postcode, '')), ' ', '')"
+            ph = "REPLACE(COALESCE(phone, ''), ' ', '')"
+            where, args = [], []
+            for kind, t in customer_search_terms(q):
+                if kind == "postcode":
+                    where.append(f"{pc} = ?"); args.append(t)
+                elif kind == "phone":
+                    where.append(f"({ph} LIKE ? OR CAST(customer_number AS TEXT) = ?)"); args += [f"%{t}%", t]
+                else:
+                    t = t.lstrip("#")
+                    like = f"%{t}%"
+                    digits = re.sub(r"\D", "", t)
+                    part = ["name LIKE ?", "email LIKE ?", f"{pc} LIKE ?"]
+                    part_args = [like, like, "%" + t.upper().replace(" ", "") + "%"]
+                    if digits and digits == t:
+                        part += [f"{ph} LIKE ?", "CAST(customer_number AS TEXT) = ?"]
+                        part_args += [f"%{digits}%", digits]
+                    where.append("(" + " OR ".join(part) + ")"); args += part_args
+            if not where:
+                return []
+            # Exact postcode / phone / customer number matches first, then by name
             rows = conn.execute(f"""SELECT {CUSTOMER_FIELDS} FROM customers
-                                    WHERE name LIKE ? OR phone LIKE ? OR email LIKE ? OR CAST(customer_number AS TEXT) = ?
-                                    ORDER BY name LIMIT 50""",
-                                (like, f"%{digits or q}%", like, q)).fetchall()
+                                    WHERE {" AND ".join(where)}
+                                    ORDER BY CASE WHEN {pc} = ? OR {ph} = ? OR CAST(customer_number AS TEXT) = ? THEN 0 ELSE 1 END,
+                                             name LIMIT 50""",
+                                args + [q.upper().replace(" ", ""), normalise_phone(q), q.lstrip("#")]).fetchall()
         else:
             rows = conn.execute(f"SELECT {CUSTOMER_FIELDS} FROM customers ORDER BY id DESC LIMIT 50").fetchall()
     return [dict(r) for r in rows]
@@ -3530,6 +3579,29 @@ def manifest():
     }, media_type="application/manifest+json")
 
 
+@app.get("/customer.webmanifest")
+def customer_manifest(shop: int = 0):
+    """Lets the customer page be installed as its own app. shop=1 is the salon PC / iPad
+    version, which opens on "Check my minutes" and logs customers out by itself."""
+    start = "/customer?shop=1" if shop else "/customer"
+    return JSONResponse({
+        "name": "The Tanning Co. – Customer login" if shop else "The Tanning Co. – My minutes",
+        "short_name": "Customer Login" if shop else "Tanning Co.",
+        "description": "Check your minutes, expiry dates and packages at The Tanning Co.",
+        "id": start,
+        "start_url": start,
+        "scope": "/customer",
+        "display": "standalone",
+        "background_color": "#fff7ef",
+        "theme_color": "#fff7ef",
+        "icons": [
+            {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+            {"src": "/static/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }, media_type="application/manifest+json")
+
+
 def site_url(request: Request) -> str:
     """The address staff use to reach the app (Render sits behind https)."""
     base = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
@@ -3542,19 +3614,31 @@ def site_url(request: Request) -> str:
     return f"{scheme}://{host}"
 
 
+SHORTCUT_TARGETS = {
+    # for=        (page,                 file name)
+    "staff":    ("/login",             "The Tanning Co Staff"),
+    "customer": ("/customer?shop=1",   "The Tanning Co Customer Login"),
+}
+
+
 @app.get("/api/shortcut/{kind}")
 def desktop_shortcut(kind: str, request: Request):
-    """A desktop shortcut file that opens the staff sign-in page. Holds no login details."""
+    """A desktop shortcut file for the staff sign-in page or the in-salon customer login.
+    Holds no login details."""
+    target = request.query_params.get("for", "staff")
+    if target not in SHORTCUT_TARGETS:
+        raise HTTPException(404, "Unknown shortcut")
+    page, title = SHORTCUT_TARGETS[target]
     base = site_url(request)
-    link = base + "/login"
+    link = base + page
     if kind == "windows":
         body = f"[InternetShortcut]\r\nURL={link}\r\nIconIndex=0\r\nIconFile={base}/favicon.ico\r\n"
-        name, media = "The Tanning Co Staff.url", "application/internet-shortcut"
+        name, media = f"{title}.url", "application/internet-shortcut"
     elif kind == "mac":
         body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
                 '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                f'<plist version="1.0"><dict><key>URL</key><string>{link}</string></dict></plist>\n')
-        name, media = "The Tanning Co Staff.webloc", "application/x-apple-plist"
+                f'<plist version="1.0"><dict><key>URL</key><string>{html.escape(link)}</string></dict></plist>\n')
+        name, media = f"{title}.webloc", "application/x-apple-plist"
     else:
         raise HTTPException(404, "Unknown shortcut type")
     return Response(body, media_type=media,
@@ -3563,7 +3647,9 @@ def desktop_shortcut(kind: str, request: Request):
 
 @app.get("/api/shortcut-link")
 def shortcut_link(request: Request):
-    return {"url": site_url(request) + "/login"}
+    base = site_url(request)
+    return {"url": base + "/login", "customer_url": base + "/customer",
+            "customer_salon_url": base + "/customer?shop=1"}
 
 
 @app.get("/healthz")

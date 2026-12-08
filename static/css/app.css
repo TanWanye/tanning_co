@@ -314,6 +314,8 @@ table.data th { color: var(--muted); font-weight: 600; font-size: .78rem; text-t
 /* ---------- Desktop shortcut ---------- */
 .shortcut .copy-row { display: flex; gap: 8px; margin-bottom: 10px; }
 .shortcut .copy-row input { flex: 1; min-width: 0; background: var(--surface-3); border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: .92rem; }
+.shortcut .steps { padding-left: 18px; line-height: 1.5; }
+.shortcut .steps li { margin-bottom: 4px; }
 .shortcut .form-actions.start { justify-content: flex-start; }
 .shortcut .ok-text { color: var(--free); }
 
