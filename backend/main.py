@@ -146,6 +146,8 @@ def init_db():
             ("consent_updated_at", "TEXT"),
             ("source", "TEXT"),               # staff / self / import
             ("id_checked_at", "TEXT"), ("id_checked_by", "TEXT"),
+            ("auto_approved_at", "TEXT"),     # sign-up approved without a manager (in store / automatic)
+            ("auto_approved_by", "TEXT"),     # "In store" or "Automatic"
             ("unsubscribe_token", "TEXT"),
         ]:
             add_column(c, "customers", col, typ)
@@ -627,7 +629,28 @@ def package_status(c, customer_id):
             "package_left_today": max(0, PACKAGE_DAILY_MINUTES - used) if active else 0}
 
 
-def start_session(c, customer_id, room_id, minutes, use_package=None, who=""):
+def check_age_before_session(c, customer, id_type=None, who=""):
+    """By law under-18s must not use a sunbed. Before a customer's first session a member of
+    staff confirms they've seen photo ID showing 18+ (recorded once, with their name)."""
+    if customer["dob"]:
+        try:
+            if age_on(date.fromisoformat(str(customer["dob"])[:10]), date.today()) < 18:
+                raise HTTPException(400, f"{customer['name']}'s date of birth shows they're under 18 - by law they can't use a sunbed")
+        except ValueError:
+            pass
+    if customer["id_checked_at"]:
+        return None
+    if not id_type:
+        raise HTTPException(409, {"code": "id_check_needed",
+                                  "message": f"First session for {customer['name']} - check their photo ID shows they're 18 or over",
+                                  "customer_id": customer["id"], "name": customer["name"], "dob": customer["dob"]})
+    id_type = id_type if id_type in ID_TYPES else "Other"
+    c.execute("UPDATE customers SET id_checked_at = ?, id_checked_by = ?, id_type = ? WHERE id = ?",
+              (now_str(), who or "staff", id_type, customer["id"]))
+    return id_type
+
+
+def start_session(c, customer_id, room_id, minutes, use_package=None, who="", id_type=None):
     """Start a customer on a free bed, paid from their unlimited package (15 min a day) or their minutes."""
     if minutes < 1 or minutes > MAX_SESSION_MINUTES:
         raise HTTPException(400, "Minutes must be between 1 and 30")
@@ -638,6 +661,7 @@ def start_session(c, customer_id, room_id, minutes, use_package=None, who=""):
     room = c.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
     if not room or room["status"] != "available":
         raise HTTPException(400, "That bed isn't free")
+    check_age_before_session(c, customer, id_type, who)
     pkg = package_status(c, customer_id)
     if use_package is None:
         use_package = pkg["package_active"] and pkg["package_left_today"] > 0
@@ -731,7 +755,7 @@ def check_password(pw: str):
 CUSTOMER_FIELDS = """id, name, phone, email, orders, visits, avg_spend, remaining_minutes, id_type,
     created_at, postcode, shop, customer_number, package_type, package_expires, dob, skin_type,
     declaration_at, marketing_email, marketing_sms, consent_updated_at, source, id_checked_at,
-    id_checked_by, (pin_hash IS NOT NULL) AS has_pin, COALESCE(owed_minutes, 0) AS owed_minutes"""
+    id_checked_by, auto_approved_at, auto_approved_by, (pin_hash IS NOT NULL) AS has_pin, COALESCE(owed_minutes, 0) AS owed_minutes"""
 
 
 def next_customer_number(c) -> int:
@@ -889,6 +913,7 @@ class PublicRegister(BaseModel):
     marketing_sms: bool = False
     pin: str
     website: Optional[str] = ""   # hidden field - only bots fill it in
+    device_key: Optional[str] = ""  # set when signing up on the salon PC / iPad
 
 
 class CustomerLogin(BaseModel):
@@ -919,6 +944,7 @@ class OrderCreate(BaseModel):
 class AssignRoom(BaseModel):
     queue_id: int
     room_id: int
+    id_type: Optional[str] = None
 
 
 class UseMinutes(BaseModel):
@@ -926,10 +952,12 @@ class UseMinutes(BaseModel):
     minutes: int
     room_id: int
     use_package: Optional[bool] = None   # None = use the package if one is running and has time left today
+    id_type: Optional[str] = None        # first session: the photo ID staff have just seen
 
 
 class WaitlistStart(BaseModel):
     room_id: Optional[int] = None
+    id_type: Optional[str] = None
 
 
 class OfferActive(BaseModel):
@@ -1203,7 +1231,7 @@ def recent_signups():
     """Customers who signed themselves up and haven't had ID checked yet."""
     with db() as conn:
         rows = conn.execute(f"""SELECT {CUSTOMER_FIELDS} FROM customers
-                                WHERE source = 'self' AND id_checked_at IS NULL
+                                WHERE source = 'self' AND id_checked_at IS NULL AND auto_approved_at IS NULL
                                 ORDER BY id DESC LIMIT 20""").fetchall()
     return [dict(r) for r in rows]
 
@@ -1431,6 +1459,28 @@ def shop_rows(c, include_closed=True):
     return [dict(r) for r in c.execute(q).fetchall()]
 
 
+def auto_approve_signups(c) -> bool:
+    """Sign-ups from home wait for a manager unless this is switched on (off by default).
+    Sign-ups made on the salon PC / iPad never wait."""
+    row = c.execute("SELECT value FROM app_settings WHERE key = 'auto_approve_signups'").fetchone()
+    return (row[0] if row else "0") == "1"
+
+
+def salon_device_key(c, new: bool = False) -> str:
+    """Secret part of the salon PC / iPad link. Sign-ups that carry it were made in store."""
+    row = c.execute("SELECT value FROM app_settings WHERE key = 'salon_device_key'").fetchone()
+    if row and row[0] and not new:
+        return row[0]
+    key = secrets.token_urlsafe(12)
+    c.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('salon_device_key', ?)", (key,))
+    return key
+
+
+def is_salon_device_key(c, key) -> bool:
+    row = c.execute("SELECT value FROM app_settings WHERE key = 'salon_device_key'").fetchone()
+    return bool(key and row and row[0] and secrets.compare_digest(str(key), row[0]))
+
+
 def rules_json():
     return {"max_owed_minutes": MAX_OWED_MINUTES, "package_daily_minutes": PACKAGE_DAILY_MINUTES,
             "minutes_valid_months": MINUTES_VALID_MONTHS, "max_session_minutes": MAX_SESSION_MINUTES}
@@ -1440,7 +1490,8 @@ def rules_json():
 def staff_config():
     """What every staff screen needs to know: open salons and the current rules."""
     with db() as conn:
-        return {"shops": shop_rows(conn, include_closed=False), "rules": rules_json(), "pay_rate": pay_rate()}
+        return {"shops": shop_rows(conn, include_closed=False), "rules": rules_json(), "pay_rate": pay_rate(),
+                "auto_approve_signups": auto_approve_signups(conn)}
 
 
 @app.get("/api/public/salons")
@@ -1460,7 +1511,7 @@ def settings_all():
                                                          period_unit, period_count FROM products ORDER BY archived, sort, id""").fetchall()]
         return {"shops": shop_rows(c), "beds": beds, "products": products, "rules": rules_json(),
                 "rule_info": {k: {"min": v[1], "max": v[2], "label": v[3], "default": v[0]} for k, v in RULES.items()},
-                "pay_rate": pay_rate(), "categories": CATEGORIES}
+                "pay_rate": pay_rate(), "categories": CATEGORIES, "auto_approve_signups": auto_approve_signups(c)}
 
 
 class ShopIn(BaseModel):
@@ -1693,6 +1744,36 @@ def settings_remove_product(product_id: int, request: Request):
     return {"ok": True}
 
 
+class SignupSettings(BaseModel):
+    auto_approve: bool
+
+
+@app.put("/api/settings/signups")
+def settings_signups(data: SignupSettings, request: Request):
+    """Switch automatic approval of online sign-ups on or off. Switching it on also
+    approves anyone still waiting in the "New sign-ups to check" list."""
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('auto_approve_signups', ?)",
+                     ("1" if data.auto_approve else "0",))
+        cleared = 0
+        if data.auto_approve:
+            cleared = conn.execute("""UPDATE customers SET auto_approved_at = ?, auto_approved_by = 'Automatic'
+                                      WHERE source = 'self' AND id_checked_at IS NULL AND auto_approved_at IS NULL""",
+                                   (now_str(),)).rowcount
+    audit(request, "signup_approval_changed", ("automatic" if data.auto_approve else "staff check") +
+          (f" - {cleared} waiting sign-up(s) approved" if cleared else ""))
+    return {"ok": True, "auto_approve": data.auto_approve, "approved_now": cleared}
+
+
+@app.post("/api/settings/salon-link/reset")
+def reset_salon_link(request: Request):
+    """New secret salon-device link, e.g. if the old one got out. Devices need setting up again."""
+    with db() as conn:
+        salon_device_key(conn, new=True)
+    audit(request, "salon_link_reset", "salon PC / iPad customer link changed")
+    return {"ok": True}
+
+
 class RulesIn(BaseModel):
     max_owed_minutes: int
     package_daily_minutes: int
@@ -1797,12 +1878,19 @@ def assign_room(queue_id: int, data: AssignRoom, request: Request):
         room = c.execute("SELECT * FROM rooms WHERE id = ?", (data.room_id,)).fetchone()
         if not room or room["status"] != "available":
             raise HTTPException(400, "Bed not available")
+        id_seen = None
+        if q["customer_id"]:
+            cust = c.execute("SELECT * FROM customers WHERE id = ?", (q["customer_id"],)).fetchone()
+            if cust and check_age_before_session(c, cust, data.id_type, staff_name(request)):
+                id_seen = f"#{cust['id']} {cust['name']} ({data.id_type}) - first session"
         items = (q["items"] or "").lower()
         minutes = next((m for m in (15, 12, 9, 6, 3) if f"{m} min" in items), 10)
         c.execute("""UPDATE rooms SET status = 'occupied', customer_name = ?, customer_id = ?, prepaid = 0,
                             remaining_minutes = ?, started_at = CURRENT_TIMESTAMP WHERE id = ?""",
                   (q["customer_name"], q["customer_id"], minutes, data.room_id))
         c.execute("DELETE FROM queue WHERE id = ?", (queue_id,))
+    if id_seen:
+        audit(request, "customer_id_checked", id_seen)
     audit(request, "bed_assigned", f"{room['name']} ← {q['customer_name']} ({minutes} min)")
     return {"message": "Room assigned", "minutes": minutes}
 
@@ -1844,8 +1932,12 @@ def use_minutes(data: UseMinutes, request: Request):
     """Start a customer on a bed: minutes come off their package allowance or their balance."""
     with db() as conn:
         c = conn.cursor()
-        customer, room, paid = start_session(c, data.customer_id, data.room_id, data.minutes, data.use_package)
+        already = c.execute("SELECT id_checked_at FROM customers WHERE id = ?", (data.customer_id,)).fetchone()
+        customer, room, paid = start_session(c, data.customer_id, data.room_id, data.minutes, data.use_package,
+                                             who=staff_name(request), id_type=data.id_type)
         note = minus_note(c, data.customer_id, customer["name"])
+    if already and not already["id_checked_at"]:
+        audit(request, "customer_id_checked", f"#{data.customer_id} {customer['name']} ({data.id_type}) - first session")
     audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({data.minutes} min, {paid}){note}")
     return {"message": "Bed assigned", "minutes_used": data.minutes, "paid_with": paid, "minus_note": note}
 
@@ -1965,8 +2057,12 @@ def start_from_waitlist(wait_id: int, data: WaitlistStart, request: Request):
             if not free:
                 raise HTTPException(400, f"No free bed at {w['shop']} yet")
             room_id = free[0]["id"]
-        customer, room, paid = start_session(c, w["customer_id"], room_id, w["minutes"], bool(w["use_package"]))
+        already = c.execute("SELECT id_checked_at FROM customers WHERE id = ?", (w["customer_id"],)).fetchone()
+        customer, room, paid = start_session(c, w["customer_id"], room_id, w["minutes"], bool(w["use_package"]),
+                                             who=staff_name(request), id_type=data.id_type)
         note = minus_note(c, w["customer_id"], customer["name"])
+    if already and not already["id_checked_at"]:
+        audit(request, "customer_id_checked", f"#{w['customer_id']} {customer['name']} ({data.id_type}) - first session")
     audit(request, "bed_assigned", f"{room['name']} ← {customer['name']} ({w['minutes']} min, {paid}, from waiting list){note}")
     return {"message": f"{customer['name']} started on {room['name']} - {w['minutes']} min{note}", "room_id": room_id}
 
@@ -3443,9 +3539,14 @@ def public_register(data: PublicRegister, request: Request):
                       (name, phone, email, postcode, data.shop, next_customer_number(c), dob.isoformat(), data.skin_type,
                        now_str(), 1 if data.marketing_email else 0, 1 if data.marketing_sms else 0, now_str(),
                        hash_secret(data.pin), secrets.token_urlsafe(16)))
-            number = c.execute("SELECT customer_number FROM customers WHERE id = ?", (c.lastrowid,)).fetchone()[0]
+            new_id = c.lastrowid
+            number = c.execute("SELECT customer_number FROM customers WHERE id = ?", (new_id,)).fetchone()[0]
+            in_store = is_salon_device_key(c, data.device_key)
+            how = "In store" if in_store else ("Automatic" if auto_approve_signups(c) else None)
+            if how:
+                c.execute("UPDATE customers SET auto_approved_at = ?, auto_approved_by = ? WHERE id = ?", (now_str(), how, new_id))
             conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (NULL, 'customer_self_signup', ?, ?)",
-                         (f"#{c.lastrowid} {name}", ip))
+                         (f"#{new_id} {name}" + (" - signed up in store" if in_store else " - approved automatically" if how else ""), ip))
     except sqlite3.IntegrityError:
         raise HTTPException(400, "That mobile number is already registered. Please ask at the desk if you need help.")
     return {"ok": True, "customer_number": number, "skin_type_warning": data.skin_type == "1"}
@@ -3580,10 +3681,16 @@ def manifest():
 
 
 @app.get("/customer.webmanifest")
-def customer_manifest(shop: int = 0):
+def customer_manifest(request: Request):
     """Lets the customer page be installed as its own app. shop=1 is the salon PC / iPad
     version, which opens on "Check my minutes" and logs customers out by itself."""
+    shop = request.query_params.get("shop") == "1"
+    key = request.query_params.get("k", "")
     start = "/customer?shop=1" if shop else "/customer"
+    if shop and key:
+        with db() as conn:
+            if is_salon_device_key(conn, key):
+                start += "&k=" + key
     return JSONResponse({
         "name": "The Tanning Co. – Customer login" if shop else "The Tanning Co. – My minutes",
         "short_name": "Customer Login" if shop else "Tanning Co.",
@@ -3629,6 +3736,9 @@ def desktop_shortcut(kind: str, request: Request):
     if target not in SHORTCUT_TARGETS:
         raise HTTPException(404, "Unknown shortcut")
     page, title = SHORTCUT_TARGETS[target]
+    if target == "customer":
+        with db() as conn:
+            page += "&k=" + salon_device_key(conn)
     base = site_url(request)
     link = base + page
     if kind == "windows":
@@ -3648,8 +3758,10 @@ def desktop_shortcut(kind: str, request: Request):
 @app.get("/api/shortcut-link")
 def shortcut_link(request: Request):
     base = site_url(request)
+    with db() as conn:
+        key = salon_device_key(conn)
     return {"url": base + "/login", "customer_url": base + "/customer",
-            "customer_salon_url": base + "/customer?shop=1"}
+            "customer_salon_url": base + "/customer?shop=1&k=" + key}
 
 
 @app.get("/healthz")

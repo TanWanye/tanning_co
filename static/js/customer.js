@@ -83,7 +83,7 @@
         postcode: form.postcode.value.trim(), dob: form.dob.value, shop: form.shop.value,
         skin_type: form.skin_type.value, declaration: form.declaration.checked, terms: form.terms.checked,
         marketing_email: form.marketing_email.checked, marketing_sms: form.marketing_sms.checked,
-        pin: form.pin.value, website: form.website.value
+        pin: form.pin.value, website: form.website.value, device_key: salon ? (params.get('k') || '') : ''
       });
       $('doneNumber').textContent = '#' + r.customer_number;
       $('doneSkin1').classList.toggle('hidden', !r.skin_type_warning);
@@ -185,7 +185,7 @@
   var params = new URLSearchParams(location.search);
   var salon = params.get('shop') === '1';
   if (salon) {
-    $('manifestLink').setAttribute('href', '/customer.webmanifest?shop=1');
+    $('manifestLink').setAttribute('href', '/customer.webmanifest?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : ''));
     $('appTitle').setAttribute('content', 'Customer Login');
     document.title = 'Customer login | The Tanning Co.';
     // Don't let a shared computer offer to save someone's number or PIN
@@ -269,7 +269,7 @@
   $('setupDone').addEventListener('click', function () {
     setupShown = false;
     $('setupBar').classList.add('hidden');
-    history.replaceState(null, '', '/customer?shop=1');
+    history.replaceState(null, '', '/customer?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : ''));
   });
 
   if (salon) {

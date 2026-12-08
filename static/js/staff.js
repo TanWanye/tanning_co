@@ -68,10 +68,48 @@
     var data = await res.json().catch(function () { return null; });
     if (!res.ok) {
       var d = data && data.detail;
+      if (d && typeof d === 'object' && !Array.isArray(d) && d.code) {
+        var coded = new Error(d.message || 'Something went wrong'); coded.code = d.code; coded.info = d; throw coded;
+      }
       if (Array.isArray(d)) d = 'Please check the form – something is missing or invalid';
       throw new Error(d || 'Something went wrong (' + res.status + ')');
     }
     return data;
+  }
+
+  // First session: staff confirm they've seen photo ID showing 18+ (asked once per customer)
+  function askIdCheck(info) {
+    return new Promise(function (resolve) {
+      var age = ageFrom(info.dob);
+      var m = openModal('Photo ID – first session',
+        '<p class="mb"><b>' + esc(info.name) + '</b> hasn\'t had their ID checked yet. By law they must be <b>18 or over</b> to use a sunbed.</p>' +
+        (info.dob ? '<p class="muted mb">Date of birth on file: <b>' + ukDate(info.dob) + '</b> (age ' + age + ') – make sure it matches the ID.</p>'
+                  : '<p class="muted mb">No date of birth on file – check the date on the ID shows they\'re 18 or over.</p>') +
+        '<label class="field"><span>ID seen</span>' + idTypeSelect('id_type') + '</label>' +
+        '<p class="muted small mb">Only needed once – it\'s saved on their profile with your name.</p>' +
+        '<div class="form-actions"><button class="btn btn-ghost" data-id-answer="no">No ID – don\'t start</button>' +
+        '<button class="btn" data-id-answer="yes">Photo ID seen – 18 or over</button></div>', { noFocus: true });
+      m.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-id-answer]');
+        if (!b && !e.target.closest('[data-action=close-modal]')) return;
+        e.stopPropagation();
+        var type = m.querySelector('[name=id_type]').value;
+        closeModal();
+        resolve(b && b.dataset.idAnswer === 'yes' ? type : null);
+      });
+    });
+  }
+
+  // Start a session; if it's the customer's first, ask for the ID check and try again
+  async function startWithIdCheck(path, body) {
+    try {
+      return await api(path, { body: body });
+    } catch (e) {
+      if (e.code !== 'id_check_needed') throw e;
+      var type = await askIdCheck(e.info);
+      if (!type) { var stop = new Error('Session not started – photo ID is needed first'); stop.cancelled = true; throw stop; }
+      return await api(path, { body: Object.assign({}, body, { id_type: type }) });
+    }
   }
 
   function toast(msg, isError) {
@@ -135,6 +173,7 @@
     SITES = {}; SHOP_NAMES = [];
     cfg.shops.forEach(function (s) { SITES[s.name] = s; SHOP_NAMES.push(s.name); });
     RULES = cfg.rules;
+    state.autoApprove = !!cfg.auto_approve_signups;
     if (state.site !== 'all' && SHOP_NAMES.indexOf(state.site) < 0) { state.site = 'all'; saveSite('all'); }
     $('siteSwitch').innerHTML = (SHOP_NAMES.length > 1 ? SHOP_NAMES : []).map(function (n) {
       return '<button data-action="site" data-site="' + esc(n) + '">' + esc(n) + '</button>';
@@ -304,7 +343,7 @@
           '<div class="muted small">' + esc(c.phone) + ' · ' + esc(c.shop || '') + ' · ' + fmtDateTime(c.created_at) + '</div>' +
           (c.skin_type === '1' ? '<div class="tags"><span class="tag bad">Skin type 1</span></div>' : '') +
           '<div class="actions"><button class="btn btn-sm btn-ghost" data-action="open-customer" data-id="' + c.id + '">Open</button></div></div>';
-      }).join('') : '<div class="empty">All checked</div>';
+      }).join('') : '<div class="empty">' + (state.autoApprove ? 'New sign-ups are approved automatically' : 'All checked') + '</div>';
     } catch (e) { /* ignore */ }
   }
 
@@ -416,7 +455,10 @@
   function profileHtml(p, history, usage, batches) {
     var age = ageFrom(p.dob);
     var tags = [];
-    tags.push(p.id_checked_at ? '<span class="tag ok">ID checked' + (p.id_type ? ' (' + esc(p.id_type) + ')' : '') + '</span>' : '<span class="tag warn">ID not checked</span>');
+    tags.push(p.id_checked_at ? '<span class="tag ok">ID checked' + (p.id_type ? ' (' + esc(p.id_type) + ')' : '') + '</span>' :
+      p.auto_approved_at ? '<span class="tag ok" title="Approved without a manager check on ' + esc(fmtDateTime(p.auto_approved_at)) + '">' +
+        (p.auto_approved_by === 'In store' ? 'Signed up in store' : 'Approved automatically') + '</span>' :
+      '<span class="tag warn">ID not checked</span>');
     if (age !== null) tags.push('<span class="tag' + (age < 18 ? ' bad' : '') + '">Age ' + age + '</span>');
     if (p.skin_type) tags.push('<span class="tag' + (p.skin_type === '1' ? ' bad' : '') + '">Skin type ' + esc(p.skin_type) + '</span>');
     else tags.push('<span class="tag warn">Skin type not recorded</span>');
@@ -429,7 +471,7 @@
     var alerts = '';
     if (p.skin_type === '1') alerts += '<div class="alert bad"><b>Skin type 1:</b> sunbed use is not recommended for this skin type. Speak to the customer before any session.</div>';
     if (age !== null && age < 18) alerts += '<div class="alert bad"><b>Under 18:</b> by law this customer must not use a sunbed.</div>';
-    if (!p.id_checked_at && p.source === 'self') alerts += '<div class="alert warn">Signed up online – check photo ID and confirm the date of birth before the first session.</div>';
+    if (!p.id_checked_at && !p.auto_approved_at && p.source === 'self') alerts += '<div class="alert warn">Signed up online – check photo ID and confirm the date of birth before the first session.</div>';
 
     var pkg = p.package_active ? 'Unlimited ' + esc(p.package_type) +
       '<div class="muted small">' + RULES.package_daily_minutes + ' min a day · ends ' + ukDate(p.package_expires) + '</div>' +
@@ -876,6 +918,14 @@
           return '<label class="field"><span>' + esc(info[k].label) + '</span><input type="number" name="' + k + '" min="' + info[k].min + '" max="' + info[k].max + '" value="' + r[k] + '" required>' +
             '<small class="muted">' + info[k].min + '–' + info[k].max + ' · normally ' + info[k].default + '</small></label>';
         }).join('') + '</div><div class="form-actions start"><button class="btn btn-sm" type="submit">Save rules</button></div><div class="error-text" data-error></div></form>' +
+        '<form data-form="settings-signups" class="panel set-card"><div class="section-label">New customer sign-ups</div>' +
+        '<p class="muted small mb">Customers who sign up <b>in store</b> on the salon PC or iPad (Customer Login icon) are approved straight away – no manager check needed.</p>' +
+        '<label class="check"><input type="checkbox" name="auto_approve"' + (d.auto_approve_signups ? ' checked' : '') + '> ' +
+        '<span><b>Also approve sign-ups from home automatically</b><br><span class="muted small">Normally customers who sign up on their own phone or computer wait in ' +
+        '"New sign-ups to check" until a manager has looked at them.</span></span></label>' +
+        '<div class="form-actions start"><button class="btn btn-sm" type="submit">Save</button>' +
+        '<button class="btn btn-sm btn-ghost" type="button" data-action="salon-link-reset">Change the salon PC / iPad link</button></div>' +
+        '<div class="error-text" data-error></div></form>' +
         '<form data-form="wage-rate-settings" class="panel set-card"><div class="form-grid">' +
         '<label class="field"><span>Staff pay per hour (£)</span><input type="number" name="rate" min="1" max="100" step="0.01" value="' + d.pay_rate.toFixed(2) + '" required>' +
         '<small class="muted">Used for wages that aren\'t approved yet</small></label></div>' +
@@ -1277,6 +1327,7 @@
     try {
       var links = await api('/api/shortcut-link');
       link = links.url; state.customerLink = links.customer_url || state.customerLink;
+      state.salonLink = links.customer_salon_url;
     } catch (e) { /* use this page's address */ }
     state.shortcutLink = link;
     var ua = navigator.userAgent;
@@ -1314,9 +1365,10 @@
       '<p class="muted small mt">Shortcut files: save to the desktop, or send to someone to save on theirs. Double-click to open the sign-in page.</p>' +
       '<div class="section-label mt">Customer login – salon PC or iPad</div>' +
       '<p class="muted small mb">Puts a <b>Customer Login</b> icon on the shop PC or iPad so customers can check their minutes, expiry dates and package. ' +
-      'It opens on "Check my minutes" and logs the customer out by itself after a minute, so the next person never sees their account.</p>' +
+      'It opens on "Check my minutes" and logs the customer out by itself after a minute, so the next person never sees their account. ' +
+      'New customers who sign up on it are approved straight away – no manager check needed.</p>' +
       '<div class="form-actions start">' +
-      '<a class="btn" href="/customer?shop=1&amp;setup=1" target="_blank" rel="noopener">Set up this ' + (ios ? 'iPad' : 'device') + '</a>' +
+      '<a class="btn" href="' + esc((state.salonLink || '/customer?shop=1') + '&setup=1') + '" target="_blank" rel="noopener">Set up this ' + (ios ? 'iPad' : 'device') + '</a>' +
       '<a class="btn btn-ghost" href="/api/shortcut/windows?for=customer" download>PC shortcut file</a>' +
       '<a class="btn btn-ghost" href="/api/shortcut/mac?for=customer" download>Mac shortcut file</a></div>' +
       '<ul class="muted small mt steps">' +
@@ -1365,7 +1417,7 @@
     'wl-start': async function (el) {
       el.disabled = true;
       try {
-        var r = await api('/api/waitlist/' + el.dataset.id + '/start', { body: { room_id: el.dataset.room ? Number(el.dataset.room) : null } });
+        var r = await startWithIdCheck('/api/waitlist/' + el.dataset.id + '/start', { room_id: el.dataset.room ? Number(el.dataset.room) : null });
         toast(r.message);
       } catch (e) { fail(e); }
       loadRooms(true); loadWaitlist(true);
@@ -1411,6 +1463,11 @@
     wages: function () { openWages(); },
     settings: function () { state.settingsTab = 'salons'; openSettings(); },
     'settings-tab': function (el) { state.settingsTab = el.dataset.tab; topModal().querySelector('.modal-body').innerHTML = settingsBody(); },
+    'salon-link-reset': async function () {
+      if (!await confirmBox('Change the salon link', 'Use this only if the salon PC / iPad link has been shared with customers. ' +
+        'Afterwards, set up each salon PC and iPad again (More → Desktop shortcuts & links) or in-store sign-ups will wait for a check.', 'Change link', true)) return;
+      try { await api('/api/settings/salon-link/reset', { method: 'POST' }); toast('Salon link changed – set up the shop devices again'); } catch (e) { fail(e); }
+    },
     'bed-move': async function (el) {
       try { await api('/api/settings/beds/' + el.dataset.id + '/move?direction=' + el.dataset.dir, { method: 'POST' }); settingsChanged('Bed order saved'); } catch (e) { fail(e); }
     },
@@ -1637,7 +1694,7 @@
   };
 
   async function assignQueue(queueId, roomId) {
-    try { await api('/api/queue/' + queueId + '/assign', { body: { queue_id: queueId, room_id: roomId } }); closeModal(); loadRooms(true); loadQueue(); toast('Bed assigned'); }
+    try { await startWithIdCheck('/api/queue/' + queueId + '/assign', { queue_id: queueId, room_id: roomId }); closeModal(); loadRooms(true); loadQueue(); toast('Bed assigned'); }
     catch (e) { fail(e); }
   }
 
@@ -1673,8 +1730,8 @@
       if (!room) throw new Error('Choose a free bed – or tap a bed in use to add them to its waiting list');
       if (!minutes) throw new Error('Enter the number of minutes');
       var pay = f.querySelector('input[name=pay]:checked');
-      var res = await api('/api/use-minutes', { body: { customer_id: Number(f.dataset.customer), minutes: minutes, room_id: room,
-                                               use_package: pay ? pay.value === 'package' : null } });
+      var res = await startWithIdCheck('/api/use-minutes', { customer_id: Number(f.dataset.customer), minutes: minutes, room_id: room,
+                                                           use_package: pay ? pay.value === 'package' : null });
       closeAllModals();
       state.pendingBed = null;
       toast(minutes + (minutes === 1 ? ' minute' : ' minutes') + ' started' + (res.minus_note || ''));
@@ -1760,6 +1817,13 @@
       ['max_owed_minutes', 'package_daily_minutes', 'minutes_valid_months', 'max_session_minutes'].forEach(function (k) { body[k] = Number(f[k].value); });
       await api('/api/settings/rules', { method: 'PUT', body: body });
       settingsChanged('Rules saved');
+    },
+    'settings-signups': async function (f) {
+      var r = await api('/api/settings/signups', { method: 'PUT', body: { auto_approve: f.auto_approve.checked } });
+      state.autoApprove = r.auto_approve;
+      settingsChanged(r.auto_approve ? 'Sign-ups from home will be approved automatically' + (r.approved_now ? ' (' + r.approved_now + ' waiting approved now)' : '') :
+        'Sign-ups from home will wait for a manager check. In-store sign-ups are still approved straight away.');
+      loadSignups();
     },
     'wage-rate-settings': async function (f) {
       await api('/api/wages-rate/set', { method: 'PUT', body: { rate: Number(f.rate.value) } });

@@ -150,6 +150,11 @@ The same window has a **Customer login – salon PC or iPad** section:
   browser save numbers or PINs, and logs the customer out after 60 seconds without a tap (with a countdown).
   An unfinished sign-up form is cleared after 3 minutes.
 * **Customers' own phones** – copy the plain `/customer` link to send out or put on a poster.
+* **New customers who sign up on the salon PC / iPad are approved straight away** – they never appear in
+  "New sign-ups to check". The salon link carries a secret key so this only works on your own devices;
+  if it ever gets shared, managers can press **Settings → Rules → Change the salon PC / iPad link** and set the
+  devices up again. Sign-ups from home still wait for a manager, unless **Also approve sign-ups from home
+  automatically** is ticked in the same place. Their profile shows "Signed up in store" or "Approved automatically".
 
 ## Finding customers
 The search box finds customers by **name, mobile number, postcode, email or customer number**.
@@ -207,6 +212,14 @@ has to match, e.g. `CV5 6NG 07700 900213`, `Smith CV2` or `CV5` for everyone in 
   No charge is taken, the 12-month expiry runs from that date, and it's recorded in the Activity log.
   Staff can carry over existing minutes **once per customer** – the button then disappears for them.
   Managers can add existing minutes as often as needed.
+
+## Photo ID at the first session (18+)
+The first time any customer goes on a bed, the app asks staff to confirm they've seen photo ID showing the
+customer is 18 or over (choose the ID type, then **Photo ID seen – 18 or over**). It's asked once per customer
+and saved on their profile with the staff member's name and the date, and written to the audit log.
+**No ID – don't start** leaves the bed free and takes no minutes. This applies to every way of starting a bed
+(Start session, the waiting list and the queue). A customer whose date of birth shows they're under 18 can't
+be started at all. Customers who already had their ID checked aren't asked again.
 
 ## In-store ID check
 
