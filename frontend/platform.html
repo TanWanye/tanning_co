@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<title>Salon system – owner</title>
+<link rel="stylesheet" href="/static/css/app.css?v=20261213a">
+<link rel="stylesheet" href="/static/css/platform.css?v=20261213a">
+</head>
+<body>
+<div class="auth-page hidden" id="signin">
+  <form class="auth-card" id="loginForm" autocomplete="on">
+    <div class="brand"><span class="sun"></span><div>Salon system<small>Owner sign in</small></div></div>
+    <h1>Owner sign in</h1>
+    <p class="muted">For the system provider only. Salon staff sign in at <a href="/login">/login</a>.</p>
+    <div id="setupNotice" class="alert warn hidden">No owner account yet. Add <b>PLATFORM_ADMIN_USERNAME</b> and
+      <b>PLATFORM_ADMIN_PASSWORD</b> (12+ characters) in Render's environment settings, then redeploy.</div>
+    <div id="pwStep">
+      <label class="field"><span>Username</span><input type="text" id="username" autocomplete="username" autocapitalize="none" required></label>
+      <label class="field"><span>Password</span><input type="password" id="password" autocomplete="current-password" required></label>
+    </div>
+    <div id="codeStep" class="hidden">
+      <label class="field"><span>Code from your authenticator app</span><input type="text" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></label>
+    </div>
+    <button class="btn btn-block" type="submit" id="loginBtn">Sign in</button>
+    <div class="error-text" id="loginError" role="alert"></div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="brand"><span class="sun"></span><div>Salon system<small>Owner</small></div></div>
+    <div class="spacer"></div>
+    <button class="btn" data-p="add">+ Add a salon business</button>
+    <button class="btn btn-ghost" data-p="log">Activity</button>
+    <button class="btn btn-ghost" data-p="2fa" id="twofaBtn">2-step sign-in</button>
+    <button class="btn btn-ghost" data-p="logout">Sign out</button>
+  </header>
+  <main class="p-wrap">
+    <p class="muted mb">Each salon business has its own separate database – their staff and customers can never see another business's data.
+      Tick the features each business pays for. Changes apply straight away.</p>
+    <div id="list"></div>
+  </main>
+</div>
+<div id="modalRoot"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/js/platform.js?v=20261213a"></script>
+</body>
+</html>

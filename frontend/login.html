@@ -8,31 +8,42 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <meta name="theme-color" content="#120e0b">
-<meta name="apple-mobile-web-app-title" content="Tanning Co">
-<title>Staff sign in | The Tanning Co. Coventry</title>
-<link rel="stylesheet" href="/static/css/app.css?v=20261205b">
+<meta name="apple-mobile-web-app-title" content="Salon staff">
+<title>Staff sign in</title>
+<link rel="stylesheet" href="/static/css/app.css?v=20261213a">
 </head>
 <body>
 <div class="auth-page">
   <form class="auth-card" id="loginForm" autocomplete="on">
-    <div class="brand"><span class="sun"></span><div>The Tanning Co.<small>Coventry · Staff system</small></div></div>
+    <div class="brand"><span class="sun"></span><div id="brandName">Salon<small>Staff system</small></div></div>
     <h1>Staff sign in</h1>
-    <p class="muted">For salon staff only. Customers can <a href="/customer">sign up or check minutes here</a>.</p>
+    <p class="muted">For salon staff only. Customers can <a href="/customer" id="customerLink">sign up or check minutes here</a>.</p>
     <div id="setupNotice" class="alert warn hidden">
       No staff accounts have been set up yet. Add <b>ADMIN_USERNAME</b> and <b>ADMIN_PASSWORD</b> in Render's
       environment settings, then redeploy.
     </div>
+    <label class="field hidden" id="salonField"><span>Salon code</span>
+      <input type="text" id="salon" autocapitalize="none" spellcheck="false" placeholder="from your manager, e.g. tanning-co">
+    </label>
+    <div id="passwordStep">
     <label class="field"><span>Username</span>
       <input type="text" id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
     </label>
     <label class="field"><span>Password</span>
       <input type="password" id="password" autocomplete="current-password" required>
     </label>
+    </div>
+    <div id="codeStep" class="hidden">
+      <p class="muted mb">Open your authenticator app and type the 6-digit code for this salon. Lost your phone? Type one of your recovery codes.</p>
+      <label class="field"><span>Code</span>
+        <input type="text" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12">
+      </label>
+    </div>
     <button class="btn btn-block" type="submit" id="loginBtn">Sign in</button>
     <div class="error-text" id="loginError" role="alert"></div>
     <div class="auth-foot">Ask your manager if you've forgotten your password.</div>
   </form>
 </div>
-<script src="/static/js/login.js?v=20261205b"></script>
+<script src="/static/js/login.js?v=20261213a"></script>
 </body>
 </html>

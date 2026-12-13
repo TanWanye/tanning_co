@@ -1,0 +1,12 @@
+body { font-family: Georgia, "Times New Roman", serif; background: #f6efe6; margin: 0; padding: 30px; color: #2a1d12; }
+.voucher { max-width: 560px; margin: 0 auto; background: #fffaf3; border: 3px double #b8873b; border-radius: 18px; padding: 34px 36px; text-align: center; }
+.v-brand { font-size: 1.1rem; letter-spacing: .18em; text-transform: uppercase; color: #8a6a3a; }
+.v-title { font-size: 2.3rem; margin: 6px 0 4px; }
+.v-value { font-size: 3.2rem; font-weight: bold; color: #b8873b; margin: 6px 0; }
+.v-to { font-size: 1.2rem; font-style: italic; margin-bottom: 8px; }
+.v-code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 1.5rem; letter-spacing: .12em; border: 1px dashed #b8873b;
+  display: inline-block; padding: 6px 16px; border-radius: 8px; margin: 10px 0 16px; }
+.v-small { font-size: .85rem; color: #6b5640; margin-top: 8px; line-height: 1.45; }
+.no-print { text-align: center; margin-top: 20px; }
+.no-print button { font: inherit; padding: 8px 18px; border-radius: 8px; border: 1px solid #b8873b; background: #b8873b; color: #fff; cursor: pointer; }
+@media print { body { background: #fff; padding: 0; } .no-print { display: none; } }

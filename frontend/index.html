@@ -8,13 +8,13 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <meta name="theme-color" content="#120e0b">
-<meta name="apple-mobile-web-app-title" content="Tanning Co">
-<title>Bed board | The Tanning Co. Coventry</title>
-<link rel="stylesheet" href="/static/css/app.css?v=20261208a">
+<meta name="apple-mobile-web-app-title" content="Salon staff">
+<title>Bed board</title>
+<link rel="stylesheet" href="/static/css/app.css?v=20261213a">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="sun"></span><div>The Tanning Co.<small>Coventry · Staff</small></div></div>
+  <div class="brand"><span class="sun"></span><div>&nbsp;<small>Staff</small></div></div>
 
   <div class="seg" id="siteSwitch" role="tablist" aria-label="Choose salon">
     <button data-action="site" data-site="all">All</button>
@@ -33,6 +33,13 @@
     <button class="btn btn-ghost" data-action="toggle-menu" data-menu="moreMenu">More ▾</button>
     <div class="menu-list hidden" id="moreMenu">
       <button data-action="report">Daily report</button>
+      <button data-action="bookings" data-feature="online_booking" class="hidden">Bookings</button>
+      <button data-action="vouchers" data-feature="gift_vouchers" class="hidden">Gift vouchers</button>
+      <div class="sep hidden" data-feature="refusals bed_hours"></div>
+      <div class="label hidden" data-feature="refusals bed_hours">Compliance</div>
+      <button data-action="refusal-new" data-feature="refusals" class="hidden">Log a refusal</button>
+      <button data-action="refusals" data-feature="refusals" class="hidden">Refusals log</button>
+      <button data-action="bed-hours" data-feature="bed_hours" class="hidden">Bed hours &amp; tubes</button>
       <div class="sep"></div>
       <div class="label">If the internet goes down</div>
       <a href="/api/offline-list" download data-offline-download>Offline list (Excel)</a>
@@ -44,16 +51,21 @@
         <div class="sep"></div>
         <div class="label">Manager</div>
         <button data-action="settings">Settings: salons, beds &amp; prices</button>
-        <button data-action="wages">Wages</button>
+        <button data-action="wages" data-feature="wages">Wages</button>
+        <button data-action="minutes-report" data-feature="minutes_report" class="hidden">Unused minutes report</button>
         <button data-action="offers">Special offers (show / hide)</button>
-        <button data-action="email-campaign">Email campaign</button>
-        <button data-action="sms-campaign">SMS campaign</button>
+        <button data-action="email-campaign" data-feature="campaigns">Email campaign</button>
+        <button data-action="sms-campaign" data-feature="campaigns">SMS campaign</button>
         <button data-action="import">Import customers (Excel)</button>
         <a href="/api/export/customers" download>Export customers (Excel)</a>
         <div class="sep"></div>
         <button data-action="staff-accounts">Staff accounts</button>
         <button data-action="activity">Activity log</button>
         <button data-action="backups">Backups (Excel)</button>
+        <button data-action="retention" data-feature="retention" class="hidden">Data clean-up (old customers)</button>
+        <button data-action="booking-settings" data-feature="online_booking" class="hidden">Online booking settings</button>
+        <button data-action="stripe-settings" data-feature="card_payments" class="hidden">Card payments (Stripe)</button>
+        <button data-action="security-settings" data-feature="manager_2fa" class="hidden">Sign-in security</button>
         <button data-action="settings">Email &amp; SMS settings</button>
       </div>
     </div>
@@ -68,6 +80,7 @@
     <div class="menu-list hidden" id="userMenu">
       <div class="label" id="userRole"></div>
       <button data-action="change-password">Change my password</button>
+      <button data-action="my-2fa" data-feature="manager_2fa" class="hidden">2-step sign-in</button>
       <a href="/customer" target="_blank" rel="noopener">Open customer sign-up page</a>
       <div class="sep"></div>
       <button data-action="logout">Sign out</button>
@@ -83,6 +96,11 @@
       <p class="muted small">Download today's list so you can carry on if the internet goes down.</p>
       <div class="form-actions start"><a class="btn btn-sm" href="/api/offline-list" download data-offline-download>Download</a>
       <button class="btn btn-sm btn-ghost" data-action="offline-later">Not today</button></div>
+    </div>
+    <div class="panel hidden" data-feature="online_booking">
+      <h3>Today's bookings <span class="badge-count" id="bookingCount">0</span></h3>
+      <div id="bookingList"><div class="empty">No bookings today</div></div>
+      <div class="actions mt"><button class="btn btn-sm btn-ghost" data-action="bookings">All bookings</button></div>
     </div>
     <div class="panel">
       <h3>Waiting list <span class="badge-count" id="waitCount">0</span></h3>
@@ -103,6 +121,7 @@
 <div id="modalRoot"></div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
-<script src="/static/js/staff.js?v=20261208a"></script>
+<script src="/static/js/staff.js?v=20261213a"></script>
+<script src="/static/js/extras.js?v=20261213a"></script>
 </body>
 </html>

@@ -14,6 +14,7 @@
     if (!res.ok) {
       var d = data.detail;
       if (Array.isArray(d)) d = 'Please check you have filled in every box.';
+      if (d && typeof d === 'object') d = d.message;
       throw new Error(d || 'Something went wrong. Please try again.');
     }
     return data;
@@ -101,6 +102,7 @@
     var res = await fetch('/api/customer/me', { credentials: 'same-origin' });
     if (!res.ok) return false;
     var me = await res.json();
+    myShop = me.shop || '';
     $('accName').textContent = 'Hi ' + me.name.split(' ')[0] + '!';
     $('accMinutes').textContent = me.remaining_minutes || 0;
     var owedNote = $('accOwed');
@@ -129,6 +131,8 @@
     } else { pkg.classList.add('hidden'); }
     var h = await fetch('/api/customer/my-history', { credentials: 'same-origin' });
     var rows = h.ok ? await h.json() : [];
+    loadBookings();
+    loadShop();
     $('accHistory').innerHTML = rows.length ? rows.map(function (o) {
       return '<div class="history-item"><b>' + esc(o.items || 'Purchase') + '</b><br><small>' +
         esc(new Date(String(o.created_at).replace(' ', 'T') + 'Z').toLocaleDateString('en-GB')) + ' · £' + (Number(o.total) || 0).toFixed(2) +
@@ -160,9 +164,144 @@
     show('login');
   });
 
+  // ---- Which salon business this page is for, and which extras it offers
+  var brand = {};
+  var myShop = '';
+  function uk2(iso) { var p = String(iso).slice(0, 10).split('-'); return p[2] + '/' + p[1] + '/' + p[0]; }
+  async function loadBrand() {
+    var q = new URLSearchParams(location.search).get('salon');
+    var r = await fetch('/api/public/brand' + (q ? '?salon=' + encodeURIComponent(q) : ''), { credentials: 'same-origin' });
+    brand = r.ok ? await r.json() : {};
+    if (!brand.name) {
+      ['tabs', 'signup', 'login'].forEach(function (id) { $(id).classList.add('hidden'); });
+      $('salonNeeded').classList.remove('hidden');
+      return false;
+    }
+    $('brandName').textContent = brand.name;
+    if (!salon) document.title = brand.name;
+    $('validMonths').textContent = brand.minutes_valid_months || 12;
+    $('bookMinutes').max = brand.max_session_minutes || 30;
+    var paid = new URLSearchParams(location.search).get('paid');
+    if (paid) {
+      var n = $('paidNote');
+      n.textContent = paid === '1' ? 'Thank you – your payment went through. Your minutes appear on your account in a moment.'
+                                   : 'Payment cancelled – nothing was taken.';
+      n.classList.remove('hidden');
+      history.replaceState(null, '', '/customer?salon=' + encodeURIComponent(brand.slug));
+    }
+    return true;
+  }
+  var brandReady = loadBrand().catch(function () { return true; });
+
+  // Booking a sunbed (only when the salon has online booking)
+  function bookDayDefault() {
+    var d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  async function loadBookings() {
+    await brandReady;
+    if (!brand.booking) { $('bookCard').classList.add('hidden'); return; }
+    $('bookCard').classList.remove('hidden');
+    var shops = Object.keys(brand.bed_types || {});
+    if (!$('bookShop').options.length) {
+      $('bookShop').innerHTML = shops.map(function (s) { return '<option' + (s === myShop ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('');
+      $('bookDay').value = bookDayDefault(); $('bookDay').min = bookDayDefault();
+      var max = new Date(); max.setDate(max.getDate() + (brand.days_ahead || 14));
+      $('bookDay').max = max.toISOString().slice(0, 10);
+      fillBeds();
+    } else if (myShop && shops.indexOf(myShop) >= 0 && $('bookShop').value !== myShop) {
+      $('bookShop').value = myShop; fillBeds();     // shared salon iPad: next customer starts on their own salon
+    }
+    var r = await fetch('/api/customer/bookings', { credentials: 'same-origin' });
+    var list = r.ok ? await r.json() : [];
+    $('myBookings').innerHTML = list.length ? '<p class="hint">Your bookings:</p>' + list.map(function (b) {
+      return '<div class="history-item"><b>' + uk2(b.start_at) + ' at ' + esc(b.start_at.slice(11, 16)) + '</b> · ' + esc(b.shop) +
+        (b.bed_type ? ' · ' + esc(b.bed_type) : '') + ' · ' + b.minutes + ' min ' +
+        '<button type="button" class="link" data-cancel-booking="' + b.id + '">Cancel</button></div>';
+    }).join('') : '';
+    loadSlots();
+  }
+  function fillBeds() {
+    var types = (brand.bed_types || {})[$('bookShop').value] || [];
+    $('bookBed').innerHTML = '<option value="">Any bed</option>' + types.map(function (t) { return '<option>' + esc(t) + '</option>'; }).join('');
+  }
+  var pickedTime = '';
+  async function loadSlots() {
+    pickedTime = '';
+    var box = $('bookSlots');
+    box.innerHTML = '<p class="hint">Loading…</p>';
+    try {
+      var r = await fetch('/api/public/booking-slots?shop=' + encodeURIComponent($('bookShop').value) + '&day=' + $('bookDay').value +
+        '&minutes=' + (Number($('bookMinutes').value) || 12) + '&bed_type=' + encodeURIComponent($('bookBed').value), { credentials: 'same-origin' });
+      var data = r.ok ? await r.json() : { slots: [] };
+      box.innerHTML = data.slots.length ? data.slots.map(function (t) {
+        return '<button type="button" class="slot" data-slot="' + t + '">' + t + '</button>';
+      }).join('') : '<p class="hint">No free times that day. Try another day.</p>';
+    } catch (e) { box.innerHTML = '<p class="hint">Couldn’t load times.</p>'; }
+  }
+  ['bookShop', 'bookDay', 'bookBed', 'bookMinutes'].forEach(function (id) {
+    $(id).addEventListener('change', function () { if (id === 'bookShop') fillBeds(); loadSlots(); });
+  });
+  $('bookSlots').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-slot]');
+    if (!b) return;
+    $('bookSlots').querySelectorAll('.slot').forEach(function (x) { x.classList.remove('picked'); });
+    b.classList.add('picked');
+    pickedTime = b.dataset.slot;
+  });
+  $('bookForm').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    $('bookError').textContent = '';
+    if (!pickedTime) { $('bookError').textContent = 'Please pick a time.'; return; }
+    $('bookBtn').disabled = true;
+    try {
+      var r = await post('/api/customer/bookings', { shop: $('bookShop').value, day: $('bookDay').value, time: pickedTime,
+        minutes: Number($('bookMinutes').value) || 12, bed_type: $('bookBed').value || null });
+      $('bookError').textContent = '';
+      $('paidNote').textContent = r.message; $('paidNote').classList.remove('hidden');
+      window.scrollTo(0, 0);
+      loadBookings();
+    } catch (ex) { $('bookError').textContent = ex.message; loadSlots(); }
+    $('bookBtn').disabled = false;
+  });
+  document.addEventListener('click', async function (e) {
+    var b = e.target.closest('[data-cancel-booking]');
+    if (!b) return;
+    if (!window.confirm('Cancel this booking?')) return;
+    try {
+      var res = await fetch('/api/customer/bookings/' + b.dataset.cancelBooking, { method: 'DELETE', credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } });
+      if (!res.ok) throw new Error();
+      loadBookings();
+    } catch (ex) { window.alert('Couldn’t cancel – please call the salon.'); }
+  });
+
+  // Buying online (only when the salon has card payments set up)
+  async function loadShop() {
+    await brandReady;
+    if (!brand.card_payments || salon) { $('buyCard').classList.add('hidden'); return; }
+    var r = await fetch('/api/public/shop-products', { credentials: 'same-origin' });
+    var data = r.ok ? await r.json() : { products: [] };
+    if (!data.products.length) { $('buyCard').classList.add('hidden'); return; }
+    $('buyList').innerHTML = data.products.map(function (p) {
+      return '<button type="button" class="buy-item" data-buy="' + p.id + '"><span><b>' + esc(p.name) + '</b>' +
+        (p.minutes ? '<small>' + p.minutes + ' minutes</small>' : '') + '</span><span class="price">£' + Number(p.price).toFixed(2) + '</span></button>';
+    }).join('');
+    $('buyCard').classList.remove('hidden');
+  }
+  $('buyList').addEventListener('click', async function (e) {
+    var b = e.target.closest('[data-buy]');
+    if (!b) return;
+    b.disabled = true;
+    $('buyError').textContent = '';
+    try {
+      var r = await post('/api/customer/buy', { product_id: Number(b.dataset.buy) });
+      if (r.url) window.location.href = r.url;
+    } catch (ex) { $('buyError').textContent = ex.message; b.disabled = false; }
+  });
+
   // Salons, addresses and phone numbers come from the server (managers keep them up to date)
   (async function loadSalons() {
     try {
+      await brandReady;
       var r = await fetch('/api/public/salons', { headers: { 'X-Requested-With': 'fetch' } });
       if (!r.ok) return;
       var salons = await r.json();
@@ -185,9 +324,10 @@
   var params = new URLSearchParams(location.search);
   var salon = params.get('shop') === '1';
   if (salon) {
-    $('manifestLink').setAttribute('href', '/customer.webmanifest?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : ''));
+    $('manifestLink').setAttribute('href', '/customer.webmanifest?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : '') +
+      (params.get('salon') ? '&salon=' + encodeURIComponent(params.get('salon')) : ''));
     $('appTitle').setAttribute('content', 'Customer Login');
-    document.title = 'Customer login | The Tanning Co.';
+    document.title = 'Customer login';
     // Don't let a shared computer offer to save someone's number or PIN
     ['phone', 'pin'].forEach(function (n) { $('loginForm')[n].setAttribute('autocomplete', 'off'); });
   }
@@ -269,16 +409,17 @@
   $('setupDone').addEventListener('click', function () {
     setupShown = false;
     $('setupBar').classList.add('hidden');
-    history.replaceState(null, '', '/customer?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : ''));
+    history.replaceState(null, '', '/customer?shop=1' + (params.get('k') ? '&k=' + encodeURIComponent(params.get('k')) : '') +
+      (params.get('salon') ? '&salon=' + encodeURIComponent(params.get('salon')) : ''));
   });
 
   if (salon) {
     // Never pick up someone else's session on a shared device
-    salonReset();
+    brandReady.then(function () { salonReset(); });
     if (setupShown) renderSetup();
   } else {
     // Already logged in (within the last 30 minutes)?
-    loadAccount().catch(function () {});
+    brandReady.then(function (ok) { if (ok !== false) loadAccount().catch(function () {}); });
     if (location.hash === '#login') show('login');
   }
 })();

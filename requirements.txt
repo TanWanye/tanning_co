@@ -6,3 +6,5 @@ openpyxl
 python-multipart
 twilio
 gunicorn
+msoffcrypto-tool
+qrcode

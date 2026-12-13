@@ -1,0 +1,12 @@
+.p-wrap { max-width: 1100px; margin: 0 auto; padding: 20px; }
+.biz { margin-bottom: 16px; }
+.biz-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+.biz-head h2 { font-size: 1.2rem; margin: 0; }
+.biz-meta { display: flex; gap: 14px; flex-wrap: wrap; font-size: .85rem; color: var(--muted); margin: 6px 0 10px; }
+.feat-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 18px; }
+.feat-groups .check { margin: 4px 0; }
+.feat-groups .check small { display: block; color: var(--muted); font-size: .78rem; }
+.biz.paused { opacity: .65; }
+.links input { font-size: .82rem; }
+.plan-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.plan-row .btn { font-size: .8rem; }

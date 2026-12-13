@@ -1,4 +1,4 @@
-"""The Tanning Co. Coventry - salon management system.
+"""Salon management system (one shared system for many tanning salon businesses).
 
 Security model
 --------------
@@ -32,15 +32,19 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.application import MIMEApplication
 
 from security import hash_secret, verify_secret, new_token, token_hash, RateLimiter
+import security
+import tenancy
+from tenancy import TEN
 
 app = FastAPI(
-    title="The Tanning Co. Coventry",
+    title="Salon management system",
     # The automatic API documentation pages listed every endpoint publicly.
     docs_url=None, redoc_url=None, openapi_url=None,
 )
@@ -52,18 +56,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 STATIC_DIR = os.path.join(PROJECT_ROOT, "static")
 FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
-DB_PATH = os.environ.get("DATABASE_PATH", os.path.join(BASE_DIR, "glowboard.db"))
+DB_PATH = tenancy.DEFAULT_DB_PATH    # the first business's database (each business has its own file)
 
 STAFF_COOKIE = "ttc_staff"
 CUSTOMER_COOKIE = "ttc_customer"
 STAFF_SESSION_HOURS = int(os.environ.get("STAFF_SESSION_HOURS", "12"))
 CUSTOMER_SESSION_MINUTES = 30
 MIN_PASSWORD_LENGTH = 10
-SHOPS = ("Wyken", "Earlsdon")       # replaced from the shops table at start-up (open salons only)
-ALL_SHOPS = SHOPS                   # every salon, including closed ones (for old records)
 DEFAULT_SHOPS = [("Wyken", "50 Torcross Ave, CV2 3NQ", "024 7665 9966", "Mon–Sat 9–9 · Sun 10–3"),
                  ("Earlsdon", "116 Albany Rd, CV5 6NG", "024 7667 4922", "Mon–Fri 9–9 · Sat 9–7 · Sun 10–3")]
-MAX_SESSION_MINUTES = 30            # longest single session; managers can change it
 SKIN_TYPES = ("1", "2", "3", "4", "5", "6")
 ID_TYPES = ("Driving licence", "Passport", "PASS card", "Other")
 
@@ -79,7 +80,7 @@ signup_limiter = RateLimiter(max_failures=10, window_seconds=3600, lockout_secon
 # ---------------------------------------------------------------------------
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(tenancy.current().db_path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -117,8 +118,11 @@ PRICE_LIST = [
 ]
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+def init_db(first_admin=None, salons=None):
+    """Create or upgrade the current business's database. `first_admin` = (username, password, name)
+    and `salons` = [names] are used for a brand-new business."""
+    t = tenancy.current()
+    os.makedirs(os.path.dirname(t.db_path) or ".", exist_ok=True)
     with db() as conn:
         c = conn.cursor()
         c.execute("PRAGMA journal_mode=WAL")
@@ -182,7 +186,7 @@ def init_db():
             c.execute("""INSERT INTO minute_batches (customer_id, minutes_added, minutes_left, bought_on, expires_on, source)
                          VALUES (?, ?, ?, ?, ?, 'carried over')""",
                       (row["id"], row["remaining_minutes"], row["remaining_minutes"], today().isoformat(),
-                       add_months(today(), MINUTES_VALID_MONTHS).isoformat()))
+                       add_months(today(), TEN.minutes_valid_months).isoformat()))
         # Old default PINs ('1234') were stored in plain text - stop using them.
         c.execute("UPDATE customers SET pin = NULL WHERE pin IS NOT NULL")
 
@@ -293,8 +297,10 @@ def init_db():
         )''')
 
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        if t.slug == tenancy.DEFAULT_SLUG:
+            c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('website', 'www.thetanningco.co.uk')")
         c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('backup_email_to', ?)",
-                  (os.environ.get("BACKUP_EMAIL_TO", DEFAULT_BACKUP_EMAIL),))
+                  (os.environ.get("BACKUP_EMAIL_TO", DEFAULT_BACKUP_EMAIL) if t.slug == tenancy.DEFAULT_SLUG else "",))
 
         # Staff accounts, sessions and the activity log
         c.execute('''CREATE TABLE IF NOT EXISTS staff_users (
@@ -329,7 +335,9 @@ def init_db():
             active INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0
         )''')
         if c.execute("SELECT COUNT(*) FROM shops").fetchone()[0] == 0:
-            for i, (n, a, ph, h) in enumerate(DEFAULT_SHOPS):
+            seed = DEFAULT_SHOPS if t.slug == tenancy.DEFAULT_SLUG and not salons else \
+                [(n, "", "", "") for n in (salons or ["Main salon"])]
+            for i, (n, a, ph, h) in enumerate(seed):
                 c.execute("INSERT INTO shops (name, address, phone, hours, sort) VALUES (?, ?, ?, ?, ?)", (n, a, ph, h, i))
         shop_names = [r[0] for r in c.execute("SELECT name FROM shops ORDER BY sort, id").fetchall()]
 
@@ -337,6 +345,15 @@ def init_db():
         add_column(c, "rooms", "shop", "TEXT")
         add_column(c, "rooms", "active", "INTEGER NOT NULL DEFAULT 1")
         add_column(c, "rooms", "sort", "INTEGER NOT NULL DEFAULT 0")
+        if c.execute("SELECT COUNT(*) FROM rooms").fetchone()[0] == 0 and t.slug != tenancy.DEFAULT_SLUG:
+            # a new business starts with 2 stand-up and 2 lay-down beds per salon (managers change them in Settings)
+            n = 0
+            for s in shop_names:
+                for kind in ("Stand-up", "Lay-down"):
+                    for k in (1, 2):
+                        n += 1
+                        c.execute("INSERT INTO rooms (id, name, type, shop, sort) VALUES (?, ?, ?, ?, ?)",
+                                  (n, f"{s} {kind} {k}", kind, s, n))
         if c.execute("SELECT COUNT(*) FROM rooms").fetchone()[0] == 0:
             for i in range(1, 4):
                 c.execute("INSERT INTO rooms (id, name, type) VALUES (?, ?, 'Stand-up')", (i, f"Wyken Stand-up {i}"))
@@ -388,16 +405,22 @@ def init_db():
                 ("Demo Customer", "07700900001", "demo1@example.com", 3, 0, secrets.token_urlsafe(16)),
                 ("Sample Person", "07700900002", "", 1, 0, secrets.token_urlsafe(16)),
             ])
-            add_minutes(c, 1, 24, today(), add_months(today(), MINUTES_VALID_MONTHS), "demo")
+            add_minutes(c, 1, 24, today(), add_months(today(), TEN.minutes_valid_months), "demo")
 
         # First admin account, from environment variables (only if there are no staff yet)
         if c.execute("SELECT COUNT(*) FROM staff_users").fetchone()[0] == 0:
-            admin_user = os.environ.get("ADMIN_USERNAME", "").strip()
-            admin_pass = os.environ.get("ADMIN_PASSWORD", "")
+            if first_admin:
+                admin_user, admin_pass, admin_name = first_admin
+            elif t.slug == tenancy.DEFAULT_SLUG:
+                admin_user = os.environ.get("ADMIN_USERNAME", "").strip()
+                admin_pass = os.environ.get("ADMIN_PASSWORD", "")
+                admin_name = admin_user
+            else:
+                admin_user = admin_pass = admin_name = ""
             if admin_user and len(admin_pass) >= MIN_PASSWORD_LENGTH:
                 c.execute("INSERT INTO staff_users (username, display_name, password_hash, role) VALUES (?, ?, ?, 'admin')",
-                          (admin_user, admin_user, hash_secret(admin_pass)))
-                print(f"Created admin account '{admin_user}'.")
+                          (admin_user.lower(), admin_name or admin_user, hash_secret(admin_pass)))
+                print(f"[{t.slug}] Created manager account '{admin_user}'.")
             else:
                 print("WARNING: no staff accounts exist. Set ADMIN_USERNAME and ADMIN_PASSWORD "
                       f"(at least {MIN_PASSWORD_LENGTH} characters) and restart.")
@@ -406,6 +429,8 @@ def init_db():
         c.execute("DELETE FROM customer_sessions WHERE expires_at < ?", (now_str(),))
         load_shops(c)
         load_rules(c)
+        extra_tables(c)
+    t.ready = True
 
 
 # ---------------------------------------------------------------------------
@@ -420,14 +445,13 @@ RULES = {  # key: (default, min, max, description)
 
 
 def load_shops(c):
-    global SHOPS, ALL_SHOPS
+    t = tenancy.current()
     rows = c.execute("SELECT name, active FROM shops ORDER BY sort, id").fetchall()
-    ALL_SHOPS = tuple(r["name"] for r in rows) or ALL_SHOPS
-    SHOPS = tuple(r["name"] for r in rows if r["active"]) or SHOPS
+    t.all_shops = tuple(r["name"] for r in rows) or t.all_shops
+    t.shops = tuple(r["name"] for r in rows if r["active"]) or t.shops
 
 
 def load_rules(c):
-    global MAX_OWED_MINUTES, PACKAGE_DAILY_MINUTES, MINUTES_VALID_MONTHS, MAX_SESSION_MINUTES
     vals = {}
     for key, (default, lo, hi, _) in RULES.items():
         row = c.execute("SELECT value FROM app_settings WHERE key = ?", ("rule_" + key,)).fetchone()
@@ -436,10 +460,11 @@ def load_rules(c):
         except (TypeError, ValueError):
             v = default
         vals[key] = max(lo, min(hi, v))
-    MAX_OWED_MINUTES = vals["max_owed_minutes"]
-    PACKAGE_DAILY_MINUTES = vals["package_daily_minutes"]
-    MINUTES_VALID_MONTHS = vals["minutes_valid_months"]
-    MAX_SESSION_MINUTES = vals["max_session_minutes"]
+    t = tenancy.current()
+    t.max_owed_minutes = vals["max_owed_minutes"]
+    t.package_daily_minutes = vals["package_daily_minutes"]
+    t.minutes_valid_months = vals["minutes_valid_months"]
+    t.max_session_minutes = vals["max_session_minutes"]
     return vals
 
 
@@ -466,7 +491,6 @@ def now_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-MINUTES_VALID_MONTHS = 12
 DEFAULT_BACKUP_EMAIL = "wkinsella1908@gmail.com"   # weekly backups are emailed here (changeable in Backups)
 
 
@@ -518,7 +542,6 @@ def add_months(d: date, months: int) -> date:
             continue
 
 
-MAX_OWED_MINUTES = 30   # customers can go up to 30 minutes into minus; it comes off their next purchase
 
 
 def recalc_minutes(c, customer_id):
@@ -557,12 +580,12 @@ def minutes_available(c, customer_id, allow_minus=True) -> int:
     lots = lot_minutes(c, customer_id)
     if not allow_minus:
         return max(0, lots - owed_minutes(c, customer_id))
-    return lots + MAX_OWED_MINUTES - owed_minutes(c, customer_id)
+    return lots + TEN.max_owed_minutes - owed_minutes(c, customer_id)
 
 
 def not_enough_minutes(name, balance, available, allow_minus=True):
     if allow_minus:
-        return HTTPException(400, f"Not enough minutes - {name} has {balance} min and can only go to -{MAX_OWED_MINUTES}. "
+        return HTTPException(400, f"Not enough minutes - {name} has {balance} min and can only go to -{TEN.max_owed_minutes}. "
                                   f"The most they can use now is {max(0, available)} min - add courses first")
     return HTTPException(400, f"Not enough minutes - {name} has {max(0, balance)} min (customers with an unlimited package "
                               f"can't go into minus)")
@@ -610,7 +633,6 @@ def expire_due(c, customer_id=None):
     return sum(touched.values())
 
 
-PACKAGE_DAILY_MINUTES = 15
 
 
 def package_status(c, customer_id):
@@ -626,7 +648,7 @@ def package_status(c, customer_id):
             "package_type": row["package_type"] if active else None,
             "package_expires": row["package_expires"] if active else None,
             "package_used_today": used if active else 0,
-            "package_left_today": max(0, PACKAGE_DAILY_MINUTES - used) if active else 0}
+            "package_left_today": max(0, TEN.package_daily_minutes - used) if active else 0}
 
 
 def check_age_before_session(c, customer, id_type=None, who=""):
@@ -635,6 +657,8 @@ def check_age_before_session(c, customer, id_type=None, who=""):
     if customer["dob"]:
         try:
             if age_on(date.fromisoformat(str(customer["dob"])[:10]), date.today()) < 18:
+                log_refusal(c, customer, "Under 18", "Date of birth on file shows under 18", who)
+                getattr(c, "connection", c).commit()
                 raise HTTPException(400, f"{customer['name']}'s date of birth shows they're under 18 - by law they can't use a sunbed")
         except ValueError:
             pass
@@ -650,9 +674,64 @@ def check_age_before_session(c, customer, id_type=None, who=""):
     return id_type
 
 
-def start_session(c, customer_id, room_id, minutes, use_package=None, who="", id_type=None):
+CONSULTATION_VALID_DAYS = 365
+SESSION_LIMIT = 60          # sessions in 12 months before staff must advise the customer
+
+
+def sessions_last_year(c, customer_id) -> int:
+    since = (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%d %H:%M:%S")
+    return c.execute("SELECT COUNT(*) FROM sessions WHERE customer_id = ? AND created_at >= ?",
+                     (customer_id, since)).fetchone()[0]
+
+
+def log_refusal(c, customer, reason, detail="", staff="", shop=None):
+    """Write to the refusals log (when the business has it switched on)."""
+    if not tenancy.current().has("refusals"):
+        return
+    c.execute("""INSERT INTO refusals (shop, customer_id, customer_name, reason, detail, staff)
+                 VALUES (?, ?, ?, ?, ?, ?)""",
+              (shop or (customer["shop"] if customer and "shop" in customer.keys() else None),
+               customer["id"] if customer else None, customer["name"] if customer else None, reason, detail[:300], staff))
+
+
+def pre_session_checks(c, customer, who="", limit_ok=False, shop=None):
+    """Compliance checks before a session (after the ID check). Each is a feature the business can switch on."""
+    t = tenancy.current()
+    if t.has("skin1_block") and str(customer["skin_type"] or "") == "1":
+        log_refusal(c, customer, "Skin type 1", "Session blocked automatically", who, shop)
+        # keep the refusal even though the session isn't started
+        getattr(c, "connection", c).commit()
+        raise HTTPException(400, f"{customer['name']} has skin type 1 - sunbeds can't be used. "
+                                 "If their skin type was recorded wrongly, update it in a new consultation.")
+    if t.has("consultation"):
+        last = customer["consultation_at"]
+        stale = (not last) or (str(last)[:10] < (today() - timedelta(days=CONSULTATION_VALID_DAYS)).isoformat())
+        if stale:
+            raise HTTPException(409, {"code": "consultation_needed",
+                                      "message": (f"{customer['name']} needs a consultation before their session"
+                                                  if not last else f"{customer['name']}'s consultation is over 12 months old - "
+                                                                   "please go through it again"),
+                                      "customer_id": customer["id"], "name": customer["name"],
+                                      "skin_type": customer["skin_type"], "medications": customer["medications"],
+                                      "contraindications": json.loads(customer["contraindications"] or "[]")})
+    if t.has("session_limit"):
+        n = sessions_last_year(c, customer["id"])
+        warned = customer["session_warning_at"]
+        warned_recently = warned and str(warned)[:10] >= (today() - timedelta(days=365)).isoformat()
+        if n >= SESSION_LIMIT and not warned_recently:
+            if not limit_ok:
+                raise HTTPException(409, {"code": "session_limit",
+                                          "message": f"{customer['name']} has had {n} sessions in the last 12 months",
+                                          "customer_id": customer["id"], "name": customer["name"], "count": n})
+            c.execute("UPDATE customers SET session_warning_at = ?, session_warning_by = ? WHERE id = ?",
+                      (now_str(), who or "staff", customer["id"]))
+            c.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (?, 'session_limit_advised', ?, '')",
+                      (who, f"#{customer['id']} {customer['name']}: {n} sessions in 12 months - advised, chose to continue"))
+
+
+def start_session(c, customer_id, room_id, minutes, use_package=None, who="", id_type=None, limit_ok=False):
     """Start a customer on a free bed, paid from their unlimited package (15 min a day) or their minutes."""
-    if minutes < 1 or minutes > MAX_SESSION_MINUTES:
+    if minutes < 1 or minutes > TEN.max_session_minutes:
         raise HTTPException(400, "Minutes must be between 1 and 30")
     expire_due(c, customer_id)
     customer = c.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
@@ -662,6 +741,7 @@ def start_session(c, customer_id, room_id, minutes, use_package=None, who="", id
     if not room or room["status"] != "available":
         raise HTTPException(400, "That bed isn't free")
     check_age_before_session(c, customer, id_type, who)
+    pre_session_checks(c, customer, who, limit_ok, room["shop"])
     pkg = package_status(c, customer_id)
     if use_package is None:
         use_package = pkg["package_active"] and pkg["package_left_today"] > 0
@@ -669,7 +749,7 @@ def start_session(c, customer_id, room_id, minutes, use_package=None, who="", id
         if not pkg["package_active"]:
             raise HTTPException(400, f"{customer['name']} doesn't have an unlimited package running")
         if minutes > pkg["package_left_today"]:
-            raise HTTPException(400, f"Unlimited package: {PACKAGE_DAILY_MINUTES} min a day. "
+            raise HTTPException(400, f"Unlimited package: {TEN.package_daily_minutes} min a day. "
                                      f"{customer['name']} has {pkg['package_left_today']} min left today")
         c.execute("INSERT INTO package_uses (customer_id, used_on, minutes, room_name) VALUES (?, ?, ?, ?)",
                   (customer_id, today().isoformat(), minutes, room["name"]))
@@ -713,7 +793,7 @@ def staff_name(request: Request) -> str:
 
 
 def shop_from_room(name: str) -> str:
-    for s in sorted(ALL_SHOPS, key=len, reverse=True):
+    for s in sorted(TEN.all_shops, key=len, reverse=True):
         if (name or "").startswith(s):
             return s
     return "Unknown"
@@ -755,14 +835,25 @@ def check_password(pw: str):
 CUSTOMER_FIELDS = """id, name, phone, email, orders, visits, avg_spend, remaining_minutes, id_type,
     created_at, postcode, shop, customer_number, package_type, package_expires, dob, skin_type,
     declaration_at, marketing_email, marketing_sms, consent_updated_at, source, id_checked_at,
-    id_checked_by, auto_approved_at, auto_approved_by, (pin_hash IS NOT NULL) AS has_pin, COALESCE(owed_minutes, 0) AS owed_minutes"""
+    id_checked_by, auto_approved_at, auto_approved_by, (pin_hash IS NOT NULL) AS has_pin, COALESCE(owed_minutes, 0) AS owed_minutes,
+    consultation_at, consultation_by, medications, contraindications, session_warning_at, anonymised_at"""
 
 
 def next_customer_number(c) -> int:
     return c.execute("SELECT COALESCE(MAX(customer_number), 0) + 1 FROM customers").fetchone()[0]
 
 
-init_db()
+def prepare_all():
+    """Open (and upgrade) every business's database at start-up."""
+    tenancy.init_platform()
+    for t in tenancy.all_tenants():
+        tok = tenancy.use(t)
+        try:
+            init_db()
+        except Exception as e:      # one broken business must not stop the others
+            print(f"[{t.slug}] could not open its database: {e}")
+        finally:
+            tenancy.reset(tok)
 
 
 # ---------------------------------------------------------------------------
@@ -773,10 +864,13 @@ PUBLIC_PATHS = {
     "/api/auth/login", "/api/auth/status", "/api/public/salons",
     "/api/public/register",
     "/api/customer/login", "/api/customer/logout", "/api/customer/me", "/api/customer/my-history",
+    "/api/auth/2fa", "/api/public/brand", "/api/public/booking-slots", "/api/public/shop-products", "/api/customer/buy",
+    "/api/stripe/webhook", "/platform",
 }
-PUBLIC_PREFIXES = ("/static/",)
+PUBLIC_PREFIXES = ("/static/", "/api/platform/", "/api/customer/bookings", "/api/customer/buy/")
 ADMIN_PREFIXES = ("/api/email/", "/api/sms/", "/api/import/", "/api/export/", "/api/staff", "/api/audit", "/api/offers",
-                  "/api/backups", "/api/wages", "/api/settings")
+                  "/api/backups", "/api/wages", "/api/settings", "/api/retention", "/api/reports/minutes",
+                  "/api/stripe/settings", "/api/bed-hours/settings")
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 SECURITY_HEADERS = {
@@ -797,45 +891,160 @@ def load_staff_user(request: Request):
     if not token:
         return None
     with db() as conn:
-        row = conn.execute("""SELECT u.id, u.username, u.display_name, u.role, u.active, s.expires_at
+        row = conn.execute("""SELECT u.id, u.username, u.display_name, u.role, u.active, s.expires_at,
+                                     (u.totp_secret IS NOT NULL AND u.totp_secret != '') AS has_2fa
                               FROM staff_sessions s JOIN staff_users u ON u.id = s.user_id
                               WHERE s.token_hash = ?""", (token_hash(token),)).fetchone()
     if not row or not row["active"] or row["expires_at"] < now_str():
         return None
-    return dict(row)
+    u = dict(row)
+    u["needs_2fa_setup"] = bool(u["role"] == "admin" and not u["has_2fa"] and two_factor_required())
+    return u
+
+
+def two_factor_required():
+    """Managers must use 2-step sign-in when the feature is on and the business has made it compulsory."""
+    t = tenancy.current_or_none()
+    return bool(t and t.has("manager_2fa") and get_setting("require_2fa_managers", "0") == "1")
+
+
+SALON_COOKIE = "ttc_salon"
+NO_SALON_PATHS = {"/healthz", "/robots.txt", "/favicon.ico", "/platform", "/api/stripe/webhook"}
+NO_SALON_PREFIXES = ("/static/", "/api/platform/")
+# Pages that still open without a salon chosen (they ask for the salon code)
+SALON_OPTIONAL = {"/login", "/customer", "/api/auth/status", "/api/public/brand", "/manifest.webmanifest", "/customer.webmanifest", "/unsubscribe"}
+
+# Feature switches: these addresses only work when the business has the feature switched on
+FEATURE_PREFIXES = [
+    ("/api/refusals", "refusals"),
+    ("/api/consultations", "consultation"),
+    ("/api/bed-hours", "bed_hours"),
+    ("/api/retention", "retention"),
+    ("/api/2fa", "manager_2fa"),
+    ("/api/bookings", "online_booking"),
+    ("/api/customer/bookings", "online_booking"),
+    ("/api/public/booking-slots", "online_booking"),
+    ("/api/vouchers", "gift_vouchers"),
+    ("/api/reports/minutes", "minutes_report"),
+    ("/api/stripe/settings", "card_payments"),
+    ("/api/customer/buy", "card_payments"),
+    ("/api/public/shop-products", "card_payments"),
+    ("/api/email/campaign", "campaigns"),
+    ("/api/sms/campaign", "campaigns"),
+    ("/api/campaign", "campaigns"),
+    ("/api/wages", "wages"),
+    ("/print/hours-sheet", "wages"),
+]
+
+
+def feature_for(path):
+    for prefix, feat in FEATURE_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/") or path.startswith(prefix + "-") or path.startswith(prefix + "?"):
+            return feat
+    return None
+
+
+def pick_tenant(request: Request):
+    """Which business this request is for. Returns (tenant, remember) - remember=True sets the salon cookie."""
+    t = tenancy.by_domain(request.headers.get("x-forwarded-host") or request.headers.get("host"))
+    if t:
+        return t, False
+    for code in (request.query_params.get("salon"), request.headers.get("x-salon")):
+        if code:
+            t = tenancy.get(code)
+            if t:
+                return t, True
+    t = tenancy.get(request.cookies.get(SALON_COOKIE))
+    if t:
+        return t, False
+    # Links from before the system was shared (no salon code) keep opening the original business
+    return tenancy.only_one() or tenancy.fallback(), False
+
+
+def salon_message(status, message, code, is_api):
+    if is_api:
+        return JSONResponse({"detail": {"code": code, "message": message}}, status_code=status)
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Salon system</title>
+<link rel="stylesheet" href="/static/css/customer.css"></head>
+<body><main class="wrap"><div class="card"><h1>Salon system</h1><p>{html.escape(message)}</p></div></main></body></html>""",
+                        status_code=status)
 
 
 @app.middleware("http")
 async def access_control(request: Request, call_next):
     path = request.url.path
     request.state.user = None
+    request.state.tenant = None
     is_api = path.startswith("/api/")
-    public = path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES)
+    public = path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES) or path in NO_SALON_PATHS or path.startswith(NO_SALON_PREFIXES)
+    token = None
+    remember = None
 
     # Cross-site request protection: browsers won't add this header to a
     # cross-site request without permission (and we never grant it).
-    if is_api and request.method in UNSAFE_METHODS and request.headers.get("x-requested-with") != "fetch":
+    if is_api and request.method in UNSAFE_METHODS and request.headers.get("x-requested-with") != "fetch" \
+            and path != "/api/stripe/webhook":
         resp = JSONResponse({"detail": "Request blocked"}, status_code=403)
     else:
-        user = None if public and path != "/api/auth/status" else load_staff_user(request)
-        request.state.user = user
-        if not public and user is None:
+        tenant, remember = (None, False)
+        if not (path in NO_SALON_PATHS or path.startswith(NO_SALON_PREFIXES)):
+            tenant, remember = pick_tenant(request)
+        resp = None
+        if tenant is not None:
+            if not tenant.active:
+                resp = salon_message(403, f"{tenant.name}'s account is paused. Please contact your system provider.",
+                                     "salon_paused", is_api)
+            elif not tenant.ready:
+                resp = salon_message(503, "This salon's system is starting up or needs attention. Try again in a minute.",
+                                     "salon_not_ready", is_api)
+            else:
+                token = tenancy.use(tenant)
+                request.state.tenant = tenant
+                feat = feature_for(path)
+                if feat and not tenant.has(feat):
+                    resp = JSONResponse({"detail": "That feature isn't switched on for your salon"}, status_code=404) \
+                        if is_api else RedirectResponse("/", status_code=303)
+        elif not (path in NO_SALON_PATHS or path.startswith(NO_SALON_PREFIXES) or path in SALON_OPTIONAL):
             if is_api:
-                resp = JSONResponse({"detail": "Please sign in"}, status_code=401)
+                resp = salon_message(400, "Choose your salon first (use the link your salon gave you).", "salon_needed", True)
             else:
                 resp = RedirectResponse("/login", status_code=303)
-        elif not public and user["role"] != "admin" and (
-                path.startswith(ADMIN_PREFIXES)
-                or (request.method == "DELETE" and path.startswith("/api/customers/"))):
-            resp = JSONResponse({"detail": "Only a manager (admin) can do that"}, status_code=403)
-        else:
-            resp = await call_next(request)
+
+        if resp is None:
+            needs_user = not public and request.state.tenant is not None
+            user = load_staff_user(request) if (request.state.tenant is not None and
+                                                (not public or path == "/api/auth/status")) else None
+            request.state.user = user
+            if needs_user and user is None:
+                if is_api:
+                    resp = JSONResponse({"detail": "Please sign in"}, status_code=401)
+                else:
+                    resp = RedirectResponse("/login", status_code=303)
+            elif needs_user and user["role"] != "admin" and (
+                    path.startswith(ADMIN_PREFIXES)
+                    or (request.method == "DELETE" and path.startswith("/api/customers/"))):
+                resp = JSONResponse({"detail": "Only a manager (admin) can do that"}, status_code=403)
+            elif needs_user and user.get("needs_2fa_setup") and not path.startswith(("/api/2fa", "/api/auth/")) \
+                    and path not in ("/", "/login"):
+                resp = JSONResponse({"detail": {"code": "2fa_setup_needed",
+                                                "message": "Set up 2-step sign-in before carrying on"}}, status_code=403)
+            else:
+                try:
+                    resp = await call_next(request)
+                finally:
+                    pass
+    if token is not None:
+        tenancy.reset(token)
+    if remember and request.state.tenant is not None and request.cookies.get(SALON_COOKIE) != request.state.tenant.slug:
+        resp.set_cookie(SALON_COOKIE, request.state.tenant.slug, max_age=400 * 86400, httponly=True, samesite="lax",
+                        secure=request.url.scheme == "https", path="/")
 
     for k, v in SECURITY_HEADERS.items():
         resp.headers[k] = v
     if request.url.scheme == "https":
         resp.headers["Strict-Transport-Security"] = "max-age=31536000"
-    if is_api or path in ("/", "/login", "/customer"):
+    if is_api or path in ("/", "/login", "/customer", "/platform"):
         resp.headers["Cache-Control"] = "no-store"
     elif path.startswith(("/static/js/", "/static/css/")):
         # always check for a newer version so staff never see an out-of-date screen after an update
@@ -945,6 +1154,7 @@ class AssignRoom(BaseModel):
     queue_id: int
     room_id: int
     id_type: Optional[str] = None
+    limit_ok: bool = False
 
 
 class UseMinutes(BaseModel):
@@ -953,11 +1163,13 @@ class UseMinutes(BaseModel):
     room_id: int
     use_package: Optional[bool] = None   # None = use the package if one is running and has time left today
     id_type: Optional[str] = None        # first session: the photo ID staff have just seen
+    limit_ok: bool = False               # staff have advised a customer over 60 sessions a year
 
 
 class WaitlistStart(BaseModel):
     room_id: Optional[int] = None
     id_type: Optional[str] = None
+    limit_ok: bool = False
 
 
 class OfferActive(BaseModel):
@@ -979,7 +1191,7 @@ class EmailSettings(BaseModel):
     smtp_user: str
     smtp_password: str = ""
     from_email: str
-    from_name: str = "The Tanning Co. Coventry"
+    from_name: str = ""
 
 
 class CampaignEmail(BaseModel):
@@ -1006,7 +1218,7 @@ class SMSSettings(BaseModel):
 def staff_login(data: StaffLogin, request: Request):
     username = data.username.strip().lower()
     ip = client_ip(request)
-    key = f"{ip}|{username}"
+    key = f"{TEN.slug}|{ip}|{username}"
     wait = staff_login_limiter.is_locked(key) or staff_login_ip_limiter.is_locked(ip)
     if wait:
         raise HTTPException(429, f"Too many attempts. Try again in {max(1, wait // 60)} minute(s).")
@@ -1023,6 +1235,70 @@ def staff_login(data: StaffLogin, request: Request):
             conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (?, 'login_failed', '', ?)", (username, ip))
         raise HTTPException(401, "Wrong username or password")
 
+    if tenancy.current().has("manager_2fa") and user["totp_secret"]:
+        # Password was right - now ask for the code from their authenticator app
+        ticket = new_token()
+        _2fa_tickets[token_hash(ticket)] = (TEN.slug, user["id"], time.time() + 300)
+        return {"needs_code": True, "ticket": ticket}
+    return finish_staff_login(request, user, key)
+
+
+_2fa_tickets = {}     # hash of one-time ticket -> (business, user id, expiry); only lives for 5 minutes
+twofa_limiter = RateLimiter(max_failures=5, window_seconds=900, lockout_seconds=900)
+
+
+class TwoFactorLogin(BaseModel):
+    ticket: str
+    code: str
+
+
+@app.post("/api/auth/2fa")
+def staff_login_code(data: TwoFactorLogin, request: Request):
+    """Second step of signing in: the 6-digit code from the authenticator app (or a recovery code)."""
+    th = token_hash(data.ticket or "")
+    item = _2fa_tickets.get(th)
+    for k, v in list(_2fa_tickets.items()):
+        if v[2] < time.time():
+            _2fa_tickets.pop(k, None)
+    if not item or item[0] != TEN.slug or item[2] < time.time():
+        raise HTTPException(401, "That took too long - please sign in again")
+    lock_key = f"{TEN.slug}|2fa|{item[1]}"
+    wait = twofa_limiter.is_locked(lock_key)
+    if wait:
+        raise HTTPException(429, f"Too many wrong codes. Try again in {max(1, wait // 60)} minute(s).")
+    with db() as conn:
+        user = conn.execute("SELECT * FROM staff_users WHERE id = ?", (item[1],)).fetchone()
+        ok = bool(user and user["active"] and security.verify_totp(user["totp_secret"], data.code))
+        used_recovery = False
+        if not ok and user:
+            codes = json.loads(user["totp_recovery"] or "[]")
+            entered = re.sub(r"[\s-]", "", data.code or "").lower()
+            for h in codes:
+                if verify_secret(entered, h):
+                    codes.remove(h)
+                    conn.execute("UPDATE staff_users SET totp_recovery = ? WHERE id = ?", (json.dumps(codes), user["id"]))
+                    ok = used_recovery = True
+                    break
+        if not ok:
+            twofa_limiter.fail(lock_key)
+            conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (?, '2fa_failed', '', ?)",
+                         (user["username"] if user else None, client_ip(request)))
+            raise HTTPException(401, "That code isn't right - check the time on your phone and try again")
+    _2fa_tickets.pop(th, None)
+    twofa_limiter.reset(lock_key)
+    resp = finish_staff_login(request, user, f"{TEN.slug}|{client_ip(request)}|{user['username']}")
+    if used_recovery:
+        audit_system("2fa_recovery_code_used", user["username"])
+    return resp
+
+
+def audit_system(action, detail=""):
+    with db() as conn:
+        conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (NULL, ?, ?, 'system')", (action, detail[:500]))
+
+
+def finish_staff_login(request: Request, user, key):
+    ip = client_ip(request)
     with db() as conn:
         staff_login_limiter.reset(key)
         token = new_token()
@@ -1034,14 +1310,21 @@ def staff_login(data: StaffLogin, request: Request):
 
     resp = JSONResponse({"ok": True})
     set_cookie(request, resp, STAFF_COOKIE, token, STAFF_SESSION_HOURS * 3600)
+    resp.set_cookie(SALON_COOKIE, TEN.slug, max_age=400 * 86400, httponly=True, samesite="lax",
+                    secure=request.url.scheme == "https", path="/")
     return resp
 
 
 @app.get("/api/auth/status")
 def auth_status(request: Request):
+    t = request.state.tenant
+    if t is None:
+        return {"signed_in": False, "setup_needed": False, "salon": None, "salon_needed": True}
     with db() as conn:
         has_staff = conn.execute("SELECT COUNT(*) FROM staff_users").fetchone()[0] > 0
-    return {"signed_in": request.state.user is not None, "setup_needed": not has_staff}
+    return {"signed_in": request.state.user is not None, "setup_needed": not has_staff,
+            "salon": {"name": t.name, "slug": t.slug}, "salon_needed": False,
+            "several_salons": len(tenancy.all_tenants(active_only=True)) > 1}
 
 
 @app.post("/api/auth/logout")
@@ -1058,7 +1341,9 @@ def staff_logout(request: Request):
 @app.get("/api/auth/me")
 def staff_me(request: Request):
     u = request.state.user
-    return {"username": u["username"], "display_name": u["display_name"] or u["username"], "role": u["role"]}
+    return {"username": u["username"], "display_name": u["display_name"] or u["username"], "role": u["role"],
+            "has_2fa": bool(u.get("has_2fa")), "needs_2fa_setup": bool(u.get("needs_2fa_setup")),
+            "business": TEN.name, "slug": TEN.slug, "features": sorted(tenancy.current().features)}
 
 
 @app.post("/api/auth/password")
@@ -1083,7 +1368,8 @@ def change_own_password(data: PasswordChange, request: Request):
 @app.get("/api/staff")
 def list_staff():
     with db() as conn:
-        rows = conn.execute("""SELECT id, username, display_name, role, active, created_at, last_login_at
+        rows = conn.execute("""SELECT id, username, display_name, role, active, created_at, last_login_at,
+                                      (totp_secret IS NOT NULL AND totp_secret != '') AS has_2fa
                                FROM staff_users ORDER BY active DESC, username""").fetchall()
     return [dict(r) for r in rows]
 
@@ -1247,8 +1533,18 @@ def get_customer(customer_id: int):
         d["next_expiry_minutes"], d["next_expiry_on"] = next_expiry(conn, customer_id)
         d.update(package_status(conn, customer_id))
         d["existing_minutes_added"] = existing_minutes_added(conn, customer_id)
-        d["max_owed_minutes"] = MAX_OWED_MINUTES
+        d["max_owed_minutes"] = TEN.max_owed_minutes
         d["minutes_available"] = minutes_available(conn, customer_id, not d["package_active"])
+        d["sessions_last_year"] = sessions_last_year(conn, customer_id)
+        d["contraindications"] = json.loads(d["contraindications"] or "[]")
+        if tenancy.current().has("consultation"):
+            last = d["consultation_at"]
+            d["consultation_due"] = (not last) or str(last)[:10] < (today() - timedelta(days=CONSULTATION_VALID_DAYS)).isoformat()
+        if tenancy.current().has("online_booking"):
+            d["bookings"] = [dict(b) for b in conn.execute(
+                """SELECT id, shop, bed_type, start_at, minutes, status FROM bookings
+                   WHERE customer_id = ? AND start_at >= ? ORDER BY start_at LIMIT 5""",
+                (customer_id, today().isoformat())).fetchall()]
     return d
 
 
@@ -1281,7 +1577,7 @@ def add_existing_minutes(customer_id: int, data: ExistingMinutes, request: Reque
         raise HTTPException(400, "The date bought isn't a valid date")
     if bought > t:
         raise HTTPException(400, "The date bought can't be in the future")
-    expires = add_months(bought, MINUTES_VALID_MONTHS)
+    expires = add_months(bought, TEN.minutes_valid_months)
     if expires <= t:
         raise HTTPException(400, f"Minutes bought on {bought.strftime('%d/%m/%Y')} have already expired (12 months)")
     is_manager = request.state.user["role"] == "admin"
@@ -1316,7 +1612,7 @@ def validate_customer_fields(data: CustomerCreate):
     email = (data.email or "").strip()
     if email and not valid_email(email):
         raise HTTPException(400, "That email address doesn't look right")
-    shop = data.shop if data.shop in SHOPS else None
+    shop = data.shop if data.shop in TEN.shops else None
     skin = data.skin_type if data.skin_type in SKIN_TYPES else None
     dob = None
     if data.dob:
@@ -1482,8 +1778,8 @@ def is_salon_device_key(c, key) -> bool:
 
 
 def rules_json():
-    return {"max_owed_minutes": MAX_OWED_MINUTES, "package_daily_minutes": PACKAGE_DAILY_MINUTES,
-            "minutes_valid_months": MINUTES_VALID_MONTHS, "max_session_minutes": MAX_SESSION_MINUTES}
+    return {"max_owed_minutes": TEN.max_owed_minutes, "package_daily_minutes": TEN.package_daily_minutes,
+            "minutes_valid_months": TEN.minutes_valid_months, "max_session_minutes": TEN.max_session_minutes}
 
 
 @app.get("/api/config")
@@ -1491,7 +1787,8 @@ def staff_config():
     """What every staff screen needs to know: open salons and the current rules."""
     with db() as conn:
         return {"shops": shop_rows(conn, include_closed=False), "rules": rules_json(), "pay_rate": pay_rate(),
-                "auto_approve_signups": auto_approve_signups(conn)}
+                "auto_approve_signups": auto_approve_signups(conn), "business": TEN.name, "slug": TEN.slug,
+                "features": sorted(tenancy.current().features)}
 
 
 @app.get("/api/public/salons")
@@ -1799,66 +2096,69 @@ def settings_rules(data: RulesIn, request: Request):
     return {"rules": rules_json()}
 
 
+def place_order(c, customer_id, items, discount, payment_method, shop, staff, total_override=None):
+    """Add courses / packages to a customer's account. `items` = [(product_id, qty)].
+    total_override sets the money taken (e.g. 0 when paid by a gift voucher already counted when it was sold)."""
+    customer = c.execute("SELECT name FROM customers WHERE id = ?", (customer_id,)).fetchone()
+    if not customer:
+        raise HTTPException(404, "Customer not found")
+    # Use the real prices from the price list, not whatever the browser sent
+    priced = []
+    for pid, qty in items:
+        p = c.execute("SELECT id, code, name, price, category, minutes, period_unit, period_count FROM products WHERE id = ? AND active = 1 AND archived = 0", (pid,)).fetchone()
+        if not p or qty < 1 or qty > 20:
+            raise HTTPException(400, "That product or offer isn't available")
+        priced.append((p["name"], p["price"], qty, p["category"], p["minutes"] or 0, p))
+    discount = min(max(discount, 0), 100)
+    list_total = round(sum(p[1] * p[2] for p in priced) * (100 - discount) / 100, 2)
+    total = list_total if total_override is None else round(total_override, 2)
+    items_str = ", ".join(f"{p[2]}x {p[0]}" for p in priced)
+    shop = shop if shop in TEN.shops else "Unknown"
+
+    c.execute("""INSERT INTO orders (customer_id, total, discount, payment_method, items, shop, staff)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
+              (customer_id, total, discount, (payment_method or "")[:60], items_str, shop, staff))
+    order_id = c.lastrowid
+    c.execute("""UPDATE customers SET orders = orders + 1, visits = visits + 1,
+                        avg_spend = (avg_spend * orders + ?) / (orders + 1)
+                 WHERE id = ?""", (total, customer_id))
+
+    t = today()
+    order_expires = None
+    paid_back = 0
+    for name, _, qty, cat, mins, prod in priced:
+        if cat == "unlimited":
+            # Unlimited packages give 15 min a day (no minutes balance). A new package bought while one is
+            # running starts when the current one ends.
+            cur = c.execute("SELECT package_expires FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            start = t
+            if cur and cur["package_expires"] and cur["package_expires"] > t.isoformat():
+                start = date.fromisoformat(cur["package_expires"])
+            expires = package_end(start, prod, qty)
+            c.execute("UPDATE customers SET package_type = ?, package_expires = ? WHERE id = ?",
+                      (package_label(prod), expires.isoformat(), customer_id))
+        else:
+            expires = add_months(t, TEN.minutes_valid_months)
+            paid_back += add_minutes(c, customer_id, mins * qty, t, expires, name, order_id)
+        order_expires = max(order_expires or expires, expires)
+    if order_expires:
+        c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (order_expires.isoformat(), order_id))
+    balance = c.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (customer_id,)).fetchone()[0]
+    return {"order_id": order_id, "total": total, "list_total": list_total, "items": items_str,
+            "owed_paid_back": paid_back, "balance": balance}
+
+
 @app.post("/api/orders")
 def create_order(order: OrderCreate, request: Request):
     if not order.items:
         raise HTTPException(400, "No items")
     with db() as conn:
-        c = conn.cursor()
-        customer = c.execute("SELECT name FROM customers WHERE id = ?", (order.customer_id,)).fetchone()
-        if not customer:
-            raise HTTPException(404, "Customer not found")
-
-        # Use the real prices from the price list, not whatever the browser sent
-        priced = []
-        for i in order.items:
-            p = c.execute("SELECT id, code, name, price, category, minutes, period_unit, period_count FROM products WHERE id = ? AND active = 1 AND archived = 0", (i.id,)).fetchone()
-            if not p or i.qty < 1 or i.qty > 20:
-                raise HTTPException(400, "That product or offer isn't available")
-            priced.append((p["name"], p["price"], i.qty, p["category"], p["minutes"] or 0, p))
-        discount = min(max(order.discount, 0), 100)
-        total = round(sum(p[1] * p[2] for p in priced) * (100 - discount) / 100, 2)
-        items_str = ", ".join(f"{p[2]}x {p[0]}" for p in priced)
-        shop = order.shop if order.shop in SHOPS else "Unknown"
-
-        c.execute("""INSERT INTO orders (customer_id, total, discount, payment_method, items, shop, staff)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                  (order.customer_id, total, discount, order.payment_method[:40], items_str, shop, staff_name(request)))
-        order_id = c.lastrowid
-
-        is_package_only = True   # everything on the price list is added to the account as minutes
-        if not is_package_only:
-            c.execute("INSERT INTO queue (customer_id, customer_name, items, total, payment_method) VALUES (?, ?, ?, ?, ?)",
-                      (order.customer_id, customer["name"], items_str, total, order.payment_method[:40]))
-
-        c.execute("""UPDATE customers SET orders = orders + 1, visits = visits + 1,
-                            avg_spend = (avg_spend * orders + ?) / (orders + 1)
-                     WHERE id = ?""", (total, order.customer_id))
-
-        t = today()
-        order_expires = None
-        paid_back = 0
-        for name, _, qty, cat, mins, prod in priced:
-            if cat == "unlimited":
-                # Unlimited packages give 15 min a day (no minutes balance). A new package bought while one is
-                # running starts when the current one ends.
-                cur = c.execute("SELECT package_expires FROM customers WHERE id = ?", (order.customer_id,)).fetchone()
-                start = t
-                if cur and cur["package_expires"] and cur["package_expires"] > t.isoformat():
-                    start = date.fromisoformat(cur["package_expires"])
-                expires = package_end(start, prod, qty)
-                c.execute("UPDATE customers SET package_type = ?, package_expires = ? WHERE id = ?",
-                          (package_label(prod), expires.isoformat(), order.customer_id))
-            else:
-                expires = add_months(t, MINUTES_VALID_MONTHS)
-                paid_back += add_minutes(c, order.customer_id, mins * qty, t, expires, name, order_id)
-            order_expires = max(order_expires or expires, expires)
-        if order_expires:
-            c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (order_expires.isoformat(), order_id))
-        balance = c.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (order.customer_id,)).fetchone()[0]
-    audit(request, "order_created", f"#{order_id} customer #{order.customer_id}: {items_str} £{total:.2f}"
-                                    + (f" ({paid_back} owed min paid back)" if paid_back else ""))
-    return {"order_id": order_id, "total": total, "message": "Order created", "owed_paid_back": paid_back, "balance": balance}
+        r = place_order(conn.cursor(), order.customer_id, [(i.id, i.qty) for i in order.items], order.discount,
+                        order.payment_method, order.shop, staff_name(request))
+    audit(request, "order_created", f"#{r['order_id']} customer #{order.customer_id}: {r['items']} £{r['total']:.2f}"
+                                    + (f" ({r['owed_paid_back']} owed min paid back)" if r["owed_paid_back"] else ""))
+    return {"order_id": r["order_id"], "total": r["total"], "message": "Order created",
+            "owed_paid_back": r["owed_paid_back"], "balance": r["balance"]}
 
 
 @app.get("/api/queue")
@@ -1883,6 +2183,8 @@ def assign_room(queue_id: int, data: AssignRoom, request: Request):
             cust = c.execute("SELECT * FROM customers WHERE id = ?", (q["customer_id"],)).fetchone()
             if cust and check_age_before_session(c, cust, data.id_type, staff_name(request)):
                 id_seen = f"#{cust['id']} {cust['name']} ({data.id_type}) - first session"
+            if cust:
+                pre_session_checks(c, cust, staff_name(request), data.limit_ok, room["shop"])
         items = (q["items"] or "").lower()
         minutes = next((m for m in (15, 12, 9, 6, 3) if f"{m} min" in items), 10)
         c.execute("""UPDATE rooms SET status = 'occupied', customer_name = ?, customer_id = ?, prepaid = 0,
@@ -1917,10 +2219,10 @@ def finish_session(room_id: int, request: Request):
         if not room["prepaid"] and minutes_used > 0:
             if room["customer_id"]:
                 take_minutes(c, room["customer_id"], minutes_used)
-        c.execute("""INSERT INTO sessions (customer_name, customer_id, room_name, shop, minutes, paid_with)
-                     VALUES (?, ?, ?, ?, ?, ?)""",
-                  (room["customer_name"], room["customer_id"], room["name"], shop_from_room(room["name"]), minutes_used,
-                   room["paid_with"] or "minutes"))
+        c.execute("""INSERT INTO sessions (customer_name, customer_id, room_name, shop, minutes, paid_with, room_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                  (room["customer_name"], room["customer_id"], room["name"], room["shop"] or shop_from_room(room["name"]),
+                   minutes_used, room["paid_with"] or "minutes", room_id))
         c.execute("""UPDATE rooms SET status = 'available', customer_name = NULL, customer_id = NULL, remaining_minutes = 0,
                             started_at = NULL, prepaid = 0, paid_with = NULL WHERE id = ?""", (room_id,))
     audit(request, "session_finished", f"{room['name']} ({room['customer_name']}, {minutes_used} min)")
@@ -1934,7 +2236,7 @@ def use_minutes(data: UseMinutes, request: Request):
         c = conn.cursor()
         already = c.execute("SELECT id_checked_at FROM customers WHERE id = ?", (data.customer_id,)).fetchone()
         customer, room, paid = start_session(c, data.customer_id, data.room_id, data.minutes, data.use_package,
-                                             who=staff_name(request), id_type=data.id_type)
+                                             who=staff_name(request), id_type=data.id_type, limit_ok=data.limit_ok)
         note = minus_note(c, data.customer_id, customer["name"])
     if already and not already["id_checked_at"]:
         audit(request, "customer_id_checked", f"#{data.customer_id} {customer['name']} ({data.id_type}) - first session")
@@ -2006,7 +2308,7 @@ def add_to_waitlist(data: WaitlistAdd, request: Request):
                 raise HTTPException(404, "Bed not found")
             shop, where = shop_from_room(room["name"]), room["name"]
         else:
-            if data.shop not in SHOPS:
+            if data.shop not in TEN.shops:
                 raise HTTPException(400, "Choose a salon")
             shop, where = data.shop, f"next free bed at {data.shop}"
         use_pkg = None
@@ -2015,8 +2317,8 @@ def add_to_waitlist(data: WaitlistAdd, request: Request):
                                (data.customer_id, data.room_id, shop, shop)).fetchone()
             if dup:
                 raise HTTPException(400, f"{name} is already on that waiting list")
-            if not data.minutes or data.minutes < 1 or data.minutes > MAX_SESSION_MINUTES:
-                raise HTTPException(400, f"Enter the minutes for their session (1-{MAX_SESSION_MINUTES})")
+            if not data.minutes or data.minutes < 1 or data.minutes > TEN.max_session_minutes:
+                raise HTTPException(400, f"Enter the minutes for their session (1-{TEN.max_session_minutes})")
             expire_due(conn, data.customer_id)
             cust = conn.execute("SELECT remaining_minutes FROM customers WHERE id = ?", (data.customer_id,)).fetchone()
             if not cust:
@@ -2059,7 +2361,7 @@ def start_from_waitlist(wait_id: int, data: WaitlistStart, request: Request):
             room_id = free[0]["id"]
         already = c.execute("SELECT id_checked_at FROM customers WHERE id = ?", (w["customer_id"],)).fetchone()
         customer, room, paid = start_session(c, w["customer_id"], room_id, w["minutes"], bool(w["use_package"]),
-                                             who=staff_name(request), id_type=data.id_type)
+                                             who=staff_name(request), id_type=data.id_type, limit_ok=data.limit_ok)
         note = minus_note(c, w["customer_id"], customer["name"])
     if already and not already["id_checked_at"]:
         audit(request, "customer_id_checked", f"#{w['customer_id']} {customer['name']} ({data.id_type}) - first session")
@@ -2083,10 +2385,10 @@ def daily_report(date: str = None):
         sessions = conn.execute("SELECT * FROM sessions WHERE date(created_at) = ? ORDER BY created_at", (date,)).fetchall()
         orders = conn.execute("SELECT total, shop, items FROM orders WHERE date(created_at) = ?", (date,)).fetchall()
         minutes_left = {s: conn.execute("SELECT COALESCE(SUM(remaining_minutes), 0) FROM customers WHERE shop = ?", (s,)).fetchone()[0]
-                        for s in SHOPS}
+                        for s in TEN.shops}
 
     shops = {s: {"sessions": [], "minutes": 0, "money": 0, "minutes_left": minutes_left[s],
-                 "breakdown": {p: 0 for p in products_list}} for s in SHOPS}
+                 "breakdown": {p: 0 for p in products_list}} for s in TEN.shops}
     total_minutes = total_money = 0
     for o in orders:
         amt = o["total"] or 0
@@ -2101,7 +2403,7 @@ def daily_report(date: str = None):
                     break
     for s in sessions:
         s = dict(s)
-        shop = s["shop"] if s["shop"] in shops else "Wyken"
+        shop = s["shop"] if s["shop"] in shops else (next(iter(shops)) if shops else "Unknown")
         shops[shop]["sessions"].append(s)
         shops[shop]["minutes"] += s["minutes"] or 0
         total_minutes += s["minutes"] or 0
@@ -2173,11 +2475,13 @@ def export_customers(request: Request):
 # ---------------------------------------------------------------------------
 # Backups: every table saved to an Excel file once a day (and on demand); emailed once a week
 # ---------------------------------------------------------------------------
-BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(os.path.dirname(DB_PATH) or ".", "backups"))
+def backup_dir():
+    """Each business keeps its own backups next to its own database."""
+    return tenancy.current().backup_dir
 BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "45"))          # daily files kept (about 6 weeks)
 BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_EVERY_DAYS", "1"))
 BACKUP_EMAIL_EVERY_DAYS = float(os.environ.get("BACKUP_EMAIL_EVERY_DAYS", "7"))
-BACKUP_NAME_RE = re.compile(r"^tanning-co-backup_\d{4}-\d{2}-\d{2}_\d{6}(_manual)?\.xlsx$")
+BACKUP_NAME_RE = re.compile(r"^[a-z0-9-]+-backup_\d{4}-\d{2}-\d{2}_\d{6}(_manual)?\.xlsx$")
 _backup_lock = threading.Lock()
 
 BACKUP_SHEETS = [
@@ -2199,31 +2503,54 @@ BACKUP_SHEETS = [
                         t.status, t.approved_by
                  FROM timesheet_lines l JOIN timesheets t ON t.id = l.timesheet_id ORDER BY t.week_start, t.shop, l.id"""),
     ("Products", "SELECT code, name, price, category, minutes, active, note FROM products ORDER BY sort"),
+    ("Consultations", """SELECT k.at, c.customer_number, c.name, k.staff, k.skin_type, k.medications, k.contraindications,
+                                k.outcome, k.notes FROM consultations k LEFT JOIN customers c ON c.id = k.customer_id ORDER BY k.id"""),
+    ("Refusals", "SELECT at, shop, customer_name, reason, detail, staff FROM refusals ORDER BY id"),
+    ("Tube changes", "SELECT changed_on, room_name, hours_at_change, tube_type, changed_by, notes FROM tube_changes ORDER BY id"),
+    ("Bookings", "SELECT start_at, shop, customer_name, bed_type, minutes, status, source, staff, created_at FROM bookings ORDER BY id"),
+    ("Vouchers", "SELECT code, value, balance, status, bought_by, recipient, sold_at, sold_by, shop, payment_method, expires_on FROM vouchers ORDER BY id"),
     ("Staff", "SELECT username, display_name, role, active, created_at, last_login_at FROM staff_users ORDER BY id"),
     ("Activity log", "SELECT at, username, action, detail, ip FROM audit_log ORDER BY id DESC LIMIT 20000"),
 ]
 
 
+def backup_password():
+    """The password backups are locked with (only when password-protected backups are switched on)."""
+    if not tenancy.current().has("encrypted_backups"):
+        return ""
+    return get_setting("backup_password", "") or ""
+
+
+def is_locked_file(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"   # Office "encrypted package" header
+    except OSError:
+        return False
+
+
 def list_backups():
-    if not os.path.isdir(BACKUP_DIR):
+    if not os.path.isdir(backup_dir()):
         return []
     out = []
-    for name in os.listdir(BACKUP_DIR):
+    for name in os.listdir(backup_dir()):
         if BACKUP_NAME_RE.match(name):
-            path = os.path.join(BACKUP_DIR, name)
-            out.append({"name": name, "size": os.path.getsize(path), "created": os.path.getmtime(path)})
+            path = os.path.join(backup_dir(), name)
+            out.append({"name": name, "size": os.path.getsize(path), "created": os.path.getmtime(path),
+                        "locked": is_locked_file(path)})
     return sorted(out, key=lambda b: b["created"], reverse=True)
 
 
 def make_backup(manual=False):
-    """Write every table to one Excel file. Passwords, PINs and email/SMS secrets are never included."""
+    """Write every table to one Excel file. Passwords, PINs and email/SMS secrets are never included.
+    With password-protected backups on, the file is locked with the manager's backup password."""
     import pandas as pd
     with _backup_lock:
-        os.makedirs(BACKUP_DIR, exist_ok=True)
+        os.makedirs(backup_dir(), exist_ok=True)
         stamp = datetime.now(_UK).strftime("%Y-%m-%d_%H%M%S") if _UK else datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        name = f"tanning-co-backup_{stamp}{'_manual' if manual else ''}.xlsx"
-        path = os.path.join(BACKUP_DIR, name)
-        tmp = os.path.join(BACKUP_DIR, "writing_" + name)   # renamed when complete
+        name = f"{tenancy.current().slug}-backup_{stamp}{'_manual' if manual else ''}.xlsx"
+        path = os.path.join(backup_dir(), name)
+        tmp = os.path.join(backup_dir(), "writing_" + name)   # renamed when complete
         with db() as conn:
             frames = [(sheet, pd.read_sql_query(sql, conn)) for sheet, sql in BACKUP_SHEETS]
         with pd.ExcelWriter(tmp, engine="openpyxl") as xw:
@@ -2233,11 +2560,19 @@ def make_backup(manual=False):
             summary.to_excel(xw, sheet_name="Summary", index=False)
             for sheet, df in frames:
                 df.to_excel(xw, sheet_name=sheet, index=False)
+        pw = backup_password()
+        if pw:
+            # Password-protected: Excel asks for the password when the file is opened
+            from msoffcrypto.format.ooxml import OOXMLFile
+            locked = tmp + ".locked"
+            with open(tmp, "rb") as src_fh, open(locked, "wb") as out_fh:
+                OOXMLFile(src_fh).encrypt(pw, out_fh)
+            os.replace(locked, tmp)
         os.replace(tmp, path)
         # keep only the newest files; manual ones count too
         for old in list_backups()[BACKUP_KEEP:]:
             try:
-                os.remove(os.path.join(BACKUP_DIR, old["name"]))
+                os.remove(os.path.join(backup_dir(), old["name"]))
             except OSError:
                 pass
     with db() as conn:
@@ -2259,21 +2594,27 @@ def send_backup_email(name, to=None):
     stamp = datetime.now(_UK).strftime("%d/%m/%Y %H:%M") if _UK else now_str()
     if not to:
         return False, "No backup email address set"
+    if tenancy.current().has("encrypted_backups") and not is_locked_file(os.path.join(backup_dir(), name)):
+        result = (False, f"Not emailed: {name} isn't password-protected. Set a backup password in More → Backups first.")
+        set_setting("backup_email_status", "FAIL|" + result[1])
+        return result
     try:
         with db() as conn:
             settings = conn.execute("SELECT * FROM email_settings WHERE id = 1").fetchone()
         if not settings or not settings["smtp_host"]:
             raise RuntimeError("Email settings aren't set up yet (More → Email & SMS settings)")
-        path = os.path.join(BACKUP_DIR, name)
+        path = os.path.join(backup_dir(), name)
         size = os.path.getsize(path)
         msg = MIMEMultipart()
-        msg["From"] = f"{settings['from_name'] or 'The Tanning Co.'} <{settings['from_email']}>"
+        msg["From"] = f"{settings['from_name'] or TEN.name} <{settings['from_email']}>"
         msg["To"] = to
-        msg["Subject"] = f"The Tanning Co. backup - {stamp}"
+        msg["Subject"] = f"{TEN.name} backup - {stamp}"
         if size <= BACKUP_EMAIL_MAX_BYTES:
             body = (f"Attached is the latest backup of the salon system ({name}, {max(1, size // 1024)} KB).\n\n"
+                    + ("It is password-protected: Excel asks for the backup password when you open it.\n\n"
+                       if is_locked_file(path) else "") +
                     "It contains customer personal data. Keep it somewhere safe and delete old copies you no longer need.\n\n"
-                    "Sent automatically by the Tanning Co. staff system.")
+                    f"Sent automatically by the {TEN.name} staff system.")
             with open(path, "rb") as fh:
                 part = MIMEApplication(fh.read(), _subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             part.add_header("Content-Disposition", "attachment", filename=name)
@@ -2311,6 +2652,21 @@ def save_backup_settings(data: BackupSettings, request: Request):
     return {"ok": True}
 
 
+class BackupPassword(BaseModel):
+    password: str
+
+
+@app.post("/api/backups/password")
+def set_backup_password(data: BackupPassword, request: Request):
+    if not tenancy.current().has("encrypted_backups"):
+        raise HTTPException(404, "Password-protected backups aren't switched on for your salon")
+    if len(data.password) < 10:
+        raise HTTPException(400, "Use at least 10 characters for the backup password")
+    set_setting("backup_password", data.password)
+    audit(request, "backup_password_changed", "new backups will use the new password")
+    return {"ok": True, "message": "Backup password saved. Keep it somewhere safe - without it the backups can't be opened."}
+
+
 @app.post("/api/backups/email-latest")
 def email_latest_backup(request: Request):
     backups = list_backups()
@@ -2326,7 +2682,8 @@ def get_backups():
     status = get_setting("backup_email_status", "")
     with db() as conn:
         es = conn.execute("SELECT smtp_host FROM email_settings WHERE id = 1").fetchone()
-    return {"backups": list_backups(), "every_days": BACKUP_EVERY_DAYS, "keep": BACKUP_KEEP, "email_every_days": BACKUP_EMAIL_EVERY_DAYS,
+    return {"backups": list_backups(), "encryption_on": tenancy.current().has("encrypted_backups"),
+            "password_set": bool(get_setting("backup_password", "")), "every_days": BACKUP_EVERY_DAYS, "keep": BACKUP_KEEP, "email_every_days": BACKUP_EMAIL_EVERY_DAYS,
             "email_to": get_setting("backup_email_to", ""), "email_ready": bool(es and es["smtp_host"]),
             "last_email_ok": status.startswith("OK|") if status else None, "last_email": status.split("|", 1)[-1] if status else ""}
 
@@ -2340,10 +2697,10 @@ def backup_now(request: Request):
 
 @app.get("/api/backups/{name}")
 def download_backup(name: str, request: Request):
-    if not BACKUP_NAME_RE.match(name) or not os.path.isfile(os.path.join(BACKUP_DIR, name)):
+    if not BACKUP_NAME_RE.match(name) or not os.path.isfile(os.path.join(backup_dir(), name)):
         raise HTTPException(404, "Backup not found")
     audit(request, "backup_downloaded", name)
-    return FileResponse(os.path.join(BACKUP_DIR, name), filename=name,
+    return FileResponse(os.path.join(backup_dir(), name), filename=name,
                         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
@@ -2411,14 +2768,14 @@ def build_offline_list() -> bytes:
         ws.page_setup.orientation = "landscape"
         ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
         ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.oddFooter.center.text = f"The Tanning Co. offline list - made {made} - page &P of &N"
+        ws.oddFooter.center.text = f"{TEN.name} offline list - made {made} - page &P of &N"
 
     # How to use
     ws = wb.active
     ws.title = "How to use"
     ws.column_dimensions["A"].width = 110
     lines = [
-        ("The Tanning Co. - offline list", title_font),
+        (f"{TEN.name} - offline list", title_font),
         (f"Made {made}. Balances are as they were at that time.", Font(bold=True, color="C00000")),
         ("", None),
         ("Use this only when the system can't be reached (internet or website down).", Font(bold=True)),
@@ -2477,11 +2834,11 @@ def build_offline_list() -> bytes:
     log_sheet("Session log", ["Date", "Time", "Salon", "Customer name", "Customer no.", "Bed", "Minutes",
                               "Paid with", "Staff", "Entered in system"],
               [11, 8, 11, 26, 12, 16, 9, 12, 10, 12],
-              {"C": SHOPS, "H": ["Minutes", "Package"], "J": ["Yes"]})
+              {"C": TEN.shops, "H": ["Minutes", "Package"], "J": ["Yes"]})
     log_sheet("Sales log", ["Date", "Time", "Salon", "Customer name", "Customer no.", "What was bought", "Price £",
                             "Paid by", "Staff", "Entered in system"],
               [11, 8, 11, 26, 12, 26, 9, 10, 10, 12],
-              {"C": SHOPS, "H": ["Card", "Cash"], "J": ["Yes"]})
+              {"C": TEN.shops, "H": ["Card", "Cash"], "J": ["Yes"]})
     wb.active = 1
     out = io.BytesIO()
     wb.save(out)
@@ -2494,7 +2851,7 @@ def offline_list(request: Request):
     stamp = datetime.now(_UK).strftime("%Y-%m-%d_%H%M") if _UK else datetime.now().strftime("%Y-%m-%d_%H%M")
     audit(request, "offline_list_downloaded", "")
     return Response(body, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="Tanning Co offline list {stamp}.xlsx"'})
+                    headers={"Content-Disposition": f'attachment; filename="{re.sub(r"[^A-Za-z0-9 ._-]", "", TEN.name)} offline list {stamp}.xlsx"'})
 
 
 # ---------------------------------------------------------------------------
@@ -2778,8 +3135,8 @@ def check_offline_lines(c, lines: List[OfflineLine], applying=False):
             st, msg = "problem", "Customer not found"
         cs = cust_state(ln.customer_id) if st is None else None
         if st is None and ln.kind == "session":
-            if not ln.minutes or ln.minutes < 1 or ln.minutes > MAX_SESSION_MINUTES:
-                st, msg = "problem", f"Minutes must be 1-{MAX_SESSION_MINUTES}"
+            if not ln.minutes or ln.minutes < 1 or ln.minutes > TEN.max_session_minutes:
+                st, msg = "problem", f"Minutes must be 1-{TEN.max_session_minutes}"
         if st is None and ln.kind == "sale":
             p = c.execute("SELECT id, code, name, price, minutes, category, period_unit, period_count FROM products WHERE id = ?", (ln.product_id or 0,)).fetchone()
             if not p:
@@ -2815,18 +3172,18 @@ def check_offline_lines(c, lines: List[OfflineLine], applying=False):
                                  (ln.customer_id, ln.date)).fetchone()[0]
             pay = (ln.paid_with or "").lower()
             if not pay:
-                pay = "package" if pkg_active and used + ln.minutes <= PACKAGE_DAILY_MINUTES else "minutes"
+                pay = "package" if pkg_active and used + ln.minutes <= TEN.package_daily_minutes else "minutes"
             info["pay"] = pay
             if pay == "package":
                 if not pkg_active:
                     st, msg = "check", "No unlimited package running on that date - tick to record it anyway"
-                elif used + ln.minutes > PACKAGE_DAILY_MINUTES:
-                    st, msg = "check", f"That's {used + ln.minutes} package min that day (limit {PACKAGE_DAILY_MINUTES}) - tick to record it anyway"
+                elif used + ln.minutes > TEN.package_daily_minutes:
+                    st, msg = "check", f"That's {used + ln.minutes} package min that day (limit {TEN.package_daily_minutes}) - tick to record it anyway"
                 else:
-                    st, msg = "ready", f"Package: {PACKAGE_DAILY_MINUTES - used - ln.minutes} min left that day"
+                    st, msg = "ready", f"Package: {TEN.package_daily_minutes - used - ln.minutes} min left that day"
             else:
                 bal_after = cs["lots"] - cs["owed"] - ln.minutes
-                limit = -MAX_OWED_MINUTES if not pkg_active else 0
+                limit = -TEN.max_owed_minutes if not pkg_active else 0
                 if bal_after < limit:
                     st, msg = "check", (f"Takes them to {bal_after} min, past the limit ({limit}) - tick to record it anyway")
                 else:
@@ -2859,7 +3216,7 @@ def apply_offline_line(c, ln: OfflineLine, info, who: str):
     d = date.fromisoformat(ln.date)
     when = uk_to_utc_str(d, ln.time or "12:00")
     cust = c.execute("SELECT name, shop FROM customers WHERE id = ?", (ln.customer_id,)).fetchone()
-    salon = ln.salon if ln.salon in SHOPS else (cust["shop"] if cust["shop"] in SHOPS else "Unknown")
+    salon = ln.salon if ln.salon in TEN.shops else (cust["shop"] if cust["shop"] in TEN.shops else "Unknown")
     if ln.kind == "session":
         room = f"{salon} {ln.bed or 'bed'} (offline log)".strip() if salon != "Unknown" else f"{ln.bed or 'Bed'} (offline log)"
         if info["pay"] == "package":
@@ -2884,7 +3241,7 @@ def apply_offline_line(c, ln: OfflineLine, info, who: str):
             kind, exp = info["pkg"]
             c.execute("UPDATE customers SET package_type = ?, package_expires = ? WHERE id = ?", (kind, exp.isoformat(), ln.customer_id))
         else:
-            exp = add_months(d, MINUTES_VALID_MONTHS)
+            exp = add_months(d, TEN.minutes_valid_months)
             add_minutes(c, ln.customer_id, p["minutes"] or 0, d, exp, p["name"], oid)
         c.execute("UPDATE orders SET expires_on = ? WHERE id = ?", (exp.isoformat(), oid))
         detail = f"{p['name']} £{total:.2f} ({method})"
@@ -2976,7 +3333,11 @@ def print_offline_log():
 # ---------------------------------------------------------------------------
 log = logging.getLogger("tanning")
 DEFAULT_PAY_RATE = 12.71
-WAGE_DIR = os.environ.get("WAGE_DIR", os.path.join(os.path.dirname(DB_PATH) or ".", "wages"))
+def wage_dir():
+    t = tenancy.current()
+    if t.slug == tenancy.DEFAULT_SLUG and os.environ.get("wage_dir()"):
+        return os.environ["wage_dir()"]
+    return os.path.join(t.data_dir, "wages")
 ANTHROPIC_API_URL = os.environ.get("ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages")
 WAGES_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -2998,9 +3359,9 @@ def week_monday(text: str) -> date:
     return d - timedelta(days=d.weekday())
 
 
-AI_PROMPT = """This is a photo of the staff hours sheet for one salon of The Tanning Co. for the week starting {week}.
+AI_PROMPT = """This is a photo of the staff hours sheet for one salon of {business} for the week starting {week}.
 For every member of staff on the sheet, read the hours they worked on each day, exactly as the sheet shows.
-It is usually The Tanning Co. "Weekly hours sheet": each line is one shift with Day, Staff name, Start, Finish, Hours
+It is usually the salon's "Weekly hours sheet": each line is one shift with Day, Staff name, Start, Finish, Hours
 and Initials. Use the Hours column; if it's blank, work it out from Start and Finish. Use the line's Day (the day
 label covers the lines beneath it until the next day). Ignore the weekly totals box except to check against.
 - If hours are written (e.g. 7, 5.5, 7hrs), use them.
@@ -3028,7 +3389,7 @@ def ai_read_rota(image: bytes, media_type: str, week: date):
         "model": WAGES_MODEL, "max_tokens": 4000,
         "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": base64.b64encode(image).decode()}},
-            {"type": "text", "text": AI_PROMPT.format(week=week.strftime("%A %d %B %Y"))},
+            {"type": "text", "text": AI_PROMPT.format(week=week.strftime("%A %d %B %Y"), business=TEN.name)},
         ]}],
     }).encode()
     req = urllib.request.Request(ANTHROPIC_API_URL, data=body, method="POST", headers={
@@ -3114,7 +3475,7 @@ def wages_week(week: str):
             row["hours"] = round(row["hours"] + p["hours"], 2)
             row["pay"] = round(row["pay"] + p["pay"], 2)
             row["shops"].append(ts["shop"])
-    return {"week_start": monday.isoformat(), "rate": pay_rate(), "shops": SHOPS, "days": DAY_NAMES,
+    return {"week_start": monday.isoformat(), "rate": pay_rate(), "shops": TEN.shops, "days": DAY_NAMES,
             "ai_ready": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
             "timesheets": sheets, "people": sorted(combined.values(), key=lambda r: r["name"].lower()),
             "total_hours": round(sum(r["hours"] for r in combined.values()), 2),
@@ -3123,7 +3484,7 @@ def wages_week(week: str):
 
 @app.post("/api/wages/upload")
 async def wages_upload(request: Request, shop: str, week: str, photo: UploadFile = File(...), read: str = "1"):
-    if shop not in SHOPS:
+    if shop not in TEN.shops:
         raise HTTPException(400, "Choose the salon")
     monday = week_monday(week)
     data = await photo.read() if photo else b""
@@ -3140,9 +3501,9 @@ async def wages_upload(request: Request, shop: str, week: str, photo: UploadFile
     if read == "1":
         lines, notes = ai_read_rota(data, kind[0], monday)
         by_ai = 1
-    os.makedirs(WAGE_DIR, exist_ok=True)
+    os.makedirs(wage_dir(), exist_ok=True)
     fname = f"{monday.isoformat()}_{shop.lower()}_{secrets.token_hex(4)}.{kind[1]}"
-    with open(os.path.join(WAGE_DIR, fname), "wb") as f:
+    with open(os.path.join(wage_dir(), fname), "wb") as f:
         f.write(data)
     with db() as conn:
         c = conn.cursor()
@@ -3154,7 +3515,7 @@ async def wages_upload(request: Request, shop: str, week: str, photo: UploadFile
             ts_id = old["id"]
             if old["photo"]:
                 try:
-                    os.remove(os.path.join(WAGE_DIR, os.path.basename(old["photo"])))
+                    os.remove(os.path.join(wage_dir(), os.path.basename(old["photo"])))
                 except OSError:
                     pass
         else:
@@ -3211,7 +3572,7 @@ def wages_save(ts_id: int, data: TimesheetSave, request: Request):
 @app.post("/api/wages/new")
 def wages_new(shop: str, week: str, request: Request):
     """A blank timesheet to type into (no photo)."""
-    if shop not in SHOPS:
+    if shop not in TEN.shops:
         raise HTTPException(400, "Choose the salon")
     monday = week_monday(week)
     with db() as conn:
@@ -3230,7 +3591,7 @@ def wages_photo(ts_id: int):
         ts = conn.execute("SELECT photo FROM timesheets WHERE id = ?", (ts_id,)).fetchone()
     if not ts or not ts["photo"]:
         raise HTTPException(404, "No photo")
-    path = os.path.join(WAGE_DIR, os.path.basename(ts["photo"]))
+    path = os.path.join(wage_dir(), os.path.basename(ts["photo"]))
     if not os.path.exists(path):
         raise HTTPException(404, "Photo file missing")
     return FileResponse(path, headers={"Cache-Control": "private, no-store"})
@@ -3248,7 +3609,7 @@ def wages_delete(ts_id: int, request: Request):
         conn.execute("DELETE FROM timesheets WHERE id = ?", (ts_id,))
     if ts["photo"]:
         try:
-            os.remove(os.path.join(WAGE_DIR, os.path.basename(ts["photo"])))
+            os.remove(os.path.join(wage_dir(), os.path.basename(ts["photo"])))
         except OSError:
             pass
     audit(request, "wages_deleted", f"{ts['shop']} week of {ts['week_start']}")
@@ -3324,25 +3685,40 @@ def backup_email_due():
         return True
 
 
+def maintenance_for_current():
+    """One business: expire 12-month-old minutes, daily backup (emailed weekly), tidy old bookings."""
+    with db() as conn:
+        expire_due(conn)
+        if tenancy.current().has("online_booking"):
+            # bookings from before today that nobody marked are recorded as no-shows
+            conn.execute("""UPDATE bookings SET status = 'no_show', updated_at = ?, note = 'Not marked - set automatically'
+                            WHERE status = 'booked' AND substr(start_at, 1, 10) < ?""", (now_str(), today().isoformat()))
+        conn.execute("DELETE FROM staff_sessions WHERE expires_at < ?", (now_str(),))
+        conn.execute("DELETE FROM customer_sessions WHERE expires_at < ?", (now_str(),))
+    if backup_due():
+        name = make_backup()
+        if get_setting("backup_email_to", "") and backup_email_due():
+            ok, _ = send_backup_email(name)
+            if ok:
+                set_setting("backup_last_emailed", str(time.time()))
+
+
 def maintenance_loop():
-    """Hourly: expire minutes that are 12 months old; daily: make an Excel backup (emailed once a week)."""
+    """Hourly, for every business in turn."""
     while True:
-        try:
-            with db() as conn:
-                expire_due(conn)
-            if backup_due():
-                name = make_backup()
-                if get_setting("backup_email_to", "") and backup_email_due():
-                    ok, _ = send_backup_email(name)
-                    if ok:
-                        set_setting("backup_last_emailed", str(time.time()))
-        except Exception as e:      # never let the loop die
-            print("Maintenance error:", e)
+        for t in tenancy.all_tenants(active_only=True):
+            if not t.ready:
+                continue
+            tok = tenancy.use(t)
+            try:
+                maintenance_for_current()
+            except Exception as e:      # never let the loop die, and never let one business stop the others
+                print(f"[{t.slug}] maintenance error:", e)
+            finally:
+                tenancy.reset(tok)
         time.sleep(float(os.environ.get("MAINTENANCE_INTERVAL_SECONDS", "3600")))
 
 
-if os.environ.get("DISABLE_MAINTENANCE") != "1":
-    threading.Thread(target=maintenance_loop, daemon=True, name="maintenance").start()
 
 
 # ---------------------------------------------------------------------------
@@ -3401,7 +3777,15 @@ def send_campaign(campaign: CampaignEmail, request: Request):
         raise HTTPException(400, "No customers have opted in to marketing emails yet")
 
     password = os.environ.get("SMTP_PASSWORD") or settings["smtp_password"]
-    base_url = str(request.base_url).rstrip("/")
+    base_url = site_url(request)
+    with db() as conn:
+        footer_lines = "".join(
+            html.escape(f"{s['name']}: " + " • ".join(x for x in (s["address"], s["phone"]) if x)) + "<br>"
+            for s in shop_rows(conn, include_closed=False) if s["address"] or s["phone"])
+    website = get_setting("website", "")
+    if website:
+        footer_lines += html.escape(website) + "<br>"
+    footer_lines += "<br>"
     sent = failed = 0
     errors = []
     try:
@@ -3412,15 +3796,13 @@ def send_campaign(campaign: CampaignEmail, request: Request):
                 msg["From"] = f"{settings['from_name']} <{settings['from_email']}>"
                 msg["To"] = cust["contact"]
                 msg["Subject"] = campaign.subject
-                unsub = f"{base_url}/unsubscribe?t={cust['unsubscribe_token']}"
+                unsub = f"{base_url}/unsubscribe?salon={TEN.slug}&t={cust['unsubscribe_token']}"
                 msg["List-Unsubscribe"] = f"<{unsub}>"
                 body = campaign.body.replace("{name}", html.escape(cust["name"]))
                 footer = f"""
                 <br><br><hr style="border:none;border-top:1px solid #ddd;margin:20px 0">
-                <small style="color:#666"><strong>The Tanning Co. Coventry</strong><br>
-                Wyken: 50 Torcross Ave, CV2 3NQ &bull; 024 7665 9966<br>
-                Earlsdon: 116 Albany Rd, CV5 6NG &bull; 024 7667 4922<br>
-                www.thetanningco.co.uk<br><br>
+                <small style="color:#666"><strong>{html.escape(TEN.name)}</strong><br>
+                {footer_lines}
                 You're getting this because you asked for offers from us.
                 <a href="{unsub}">Unsubscribe</a></small>"""
                 msg.attach(MIMEText(body + footer, "html"))
@@ -3521,7 +3903,7 @@ def public_register(data: PublicRegister, request: Request):
         raise HTTPException(400, "Sorry - by law you must be 18 or over to use a sunbed.")
     if age > 110:
         raise HTTPException(400, "Please check your date of birth")
-    if data.shop not in SHOPS:
+    if data.shop not in TEN.shops:
         raise HTTPException(400, "Please choose your salon")
     if data.skin_type not in SKIN_TYPES:
         raise HTTPException(400, "Please choose your skin type")
@@ -3632,18 +4014,1166 @@ def customer_my_history(request: Request):
 
 
 @app.get("/unsubscribe")
-def unsubscribe(t: str = ""):
+def unsubscribe(request: Request, t: str = ""):
     ok = False
+    name = request.state.tenant.name if request.state.tenant else "Salon"
     if t:
-        with db() as conn:
-            c = conn.execute("UPDATE customers SET marketing_email = 0, consent_updated_at = ? WHERE unsubscribe_token = ?", (now_str(), t))
-            ok = c.rowcount > 0
+        # the link names the salon; older links don't, so look through every business
+        for ten in ([request.state.tenant] if request.state.tenant else []) + tenancy.all_tenants():
+            tok = tenancy.use(ten)
+            try:
+                with db() as conn:
+                    c = conn.execute("UPDATE customers SET marketing_email = 0, consent_updated_at = ? WHERE unsubscribe_token = ?",
+                                     (now_str(), t))
+                    ok = c.rowcount > 0
+            finally:
+                tenancy.reset(tok)
+            if ok:
+                name = ten.name
+                break
     msg = "You've been unsubscribed from our marketing emails." if ok else "That unsubscribe link isn't valid. Please contact us and we'll remove you."
     return HTMLResponse(f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Unsubscribe</title>
 <link rel="stylesheet" href="/static/css/customer.css"></head>
-<body><main class="wrap"><div class="brand"><span class="sun"></span>The Tanning Co.</div>
+<body><main class="wrap"><div class="brand"><span class="sun"></span>{html.escape(name)}</div>
 <div class="card"><h1>Email preferences</h1><p>{html.escape(msg)}</p></div></main></body></html>""")
+
+
+# ===========================================================================
+# NEW FEATURES (each can be switched on or off per business by the platform owner)
+# ===========================================================================
+def extra_tables(c):
+    """Tables and columns for the optional features. Safe to run on every start."""
+    add_column(c, "staff_users", "totp_secret", "TEXT")
+    add_column(c, "staff_users", "totp_pending", "TEXT")
+    add_column(c, "staff_users", "totp_recovery", "TEXT")
+    for col, typ in [("medications", "TEXT"), ("contraindications", "TEXT"), ("consultation_at", "TEXT"),
+                     ("consultation_by", "TEXT"), ("session_warning_at", "TEXT"), ("session_warning_by", "TEXT"),
+                     ("anonymised_at", "TEXT")]:
+        add_column(c, "customers", col, typ)
+    add_column(c, "sessions", "room_id", "INTEGER")
+    add_column(c, "rooms", "tube_life_hours", "INTEGER")
+    add_column(c, "shops", "open_times", "TEXT")
+    add_column(c, "products", "online", "INTEGER NOT NULL DEFAULT 1")
+    c.execute("""CREATE TABLE IF NOT EXISTS refusals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        shop TEXT, customer_id INTEGER, customer_name TEXT, reason TEXT NOT NULL, detail TEXT, staff TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS consultations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        customer_id INTEGER NOT NULL, staff TEXT, skin_type TEXT, medications TEXT, contraindications TEXT,
+        outcome TEXT, customer_confirmed INTEGER, notes TEXT)""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_consult_customer ON consultations (customer_id)")
+    c.execute("""CREATE TABLE IF NOT EXISTS tube_changes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL, room_name TEXT,
+        changed_on TEXT NOT NULL, hours_at_change REAL, tube_type TEXT, changed_by TEXT, notes TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS bookings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER, customer_name TEXT, phone TEXT,
+        shop TEXT NOT NULL, bed_type TEXT, start_at TEXT NOT NULL, minutes INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'booked', source TEXT, staff TEXT, note TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TEXT)""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_bookings_start ON bookings (shop, start_at)")
+    c.execute("""CREATE TABLE IF NOT EXISTS vouchers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, value REAL NOT NULL, balance REAL NOT NULL,
+        bought_by TEXT, recipient TEXT, sold_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, sold_by TEXT, shop TEXT,
+        payment_method TEXT, expires_on TEXT, status TEXT NOT NULL DEFAULT 'active', notes TEXT, order_id INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS voucher_uses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, voucher_id INTEGER NOT NULL, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        amount REAL NOT NULL, customer_id INTEGER, order_id INTEGER, staff TEXT, items TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS online_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, stripe_session_id TEXT UNIQUE, customer_id INTEGER, product_id INTEGER,
+        amount REAL, status TEXT NOT NULL DEFAULT 'started', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        completed_at TEXT, order_id INTEGER)""")
+    # Opening times for online booking (Mon=0 .. Sun=6); managers change them in Settings
+    for r in c.execute("SELECT id FROM shops WHERE open_times IS NULL").fetchall():
+        c.execute("UPDATE shops SET open_times = ? WHERE id = ?", (json.dumps(DEFAULT_OPEN_TIMES), r["id"]))
+
+
+DEFAULT_OPEN_TIMES = {"0": ["09:00", "21:00"], "1": ["09:00", "21:00"], "2": ["09:00", "21:00"], "3": ["09:00", "21:00"],
+                      "4": ["09:00", "21:00"], "5": ["09:00", "19:00"], "6": ["10:00", "15:00"]}
+CONTRAINDICATIONS = [
+    "Has had skin cancer, or has a family history of skin cancer",
+    "Pregnant",
+    "Takes medication that makes skin sensitive to light (e.g. some antibiotics, acne or blood pressure tablets)",
+    "Lots of moles, or unusual moles",
+    "Skin condition made worse by UV (e.g. lupus, vitiligo)",
+    "Sunburnt now, or has an open cut or rash",
+    "Epilepsy or a medical condition affected by heat or light",
+    "Has been advised by a doctor not to use sunbeds",
+]
+
+
+def staff_of(request: Request):
+    return getattr(request.state, "user", None) or {}
+
+
+def require_admin(request: Request):
+    if staff_of(request).get("role") != "admin":
+        raise HTTPException(403, "Only a manager (admin) can do that")
+
+
+def uk_now_str():
+    return datetime.now(_UK).strftime("%Y-%m-%d %H:%M") if _UK else datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------------------------------------------------------------------
+# Compliance: refusals log
+# ---------------------------------------------------------------------------
+REFUSAL_REASONS = ["No photo ID", "Under 18", "Skin type 1", "Health / medication", "Sunburnt or skin damage",
+                   "Over 60 sessions - declined", "Under the influence", "Other"]
+
+
+class RefusalIn(BaseModel):
+    reason: str
+    detail: str = ""
+    customer_id: Optional[int] = None
+    customer_name: str = ""
+    shop: Optional[str] = None
+
+
+@app.get("/api/refusals")
+def list_refusals(days: int = 90):
+    since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 3650)))).strftime("%Y-%m-%d %H:%M:%S")
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM refusals WHERE at >= ? ORDER BY id DESC LIMIT 1000", (since,)).fetchall()
+    return {"reasons": REFUSAL_REASONS, "refusals": [dict(r) for r in rows]}
+
+
+@app.post("/api/refusals")
+def add_refusal(data: RefusalIn, request: Request):
+    reason = data.reason if data.reason in REFUSAL_REASONS else "Other"
+    with db() as conn:
+        cust = conn.execute("SELECT id, name, shop FROM customers WHERE id = ?", (data.customer_id,)).fetchone() \
+            if data.customer_id else None
+        name = cust["name"] if cust else re.sub(r"\s+", " ", data.customer_name).strip()[:80] or "Not given"
+        shop = data.shop if data.shop in TEN.shops else (cust["shop"] if cust else None)
+        conn.execute("""INSERT INTO refusals (shop, customer_id, customer_name, reason, detail, staff)
+                        VALUES (?, ?, ?, ?, ?, ?)""",
+                     (shop, cust["id"] if cust else None, name, reason, data.detail.strip()[:300], staff_name(request)))
+    audit(request, "refusal_logged", f"{name}: {reason}")
+    return {"message": f"Refusal logged - {reason}"}
+
+
+@app.get("/api/refusals/export")
+def export_refusals(request: Request):
+    import pandas as pd
+    with db() as conn:
+        df = pd.read_sql_query("""SELECT at AS "When (UTC)", shop AS Salon, customer_name AS Customer, reason AS Reason,
+                                         detail AS Details, staff AS "Staff member" FROM refusals ORDER BY id DESC""", conn)
+    out = io.BytesIO()
+    df.to_excel(out, index=False)
+    out.seek(0)
+    audit(request, "refusals_exported", f"{len(df)} rows")
+    return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": 'attachment; filename="refusals log.xlsx"'})
+
+
+# ---------------------------------------------------------------------------
+# Compliance: consultation & consent (before first session, then every 12 months)
+# ---------------------------------------------------------------------------
+class ConsultationIn(BaseModel):
+    skin_type: str
+    medications: str = ""
+    contraindications: List[str] = []
+    customer_confirmed: bool
+    outcome: str = "ok"           # ok | refused | gp_advice
+    notes: str = ""
+
+
+@app.get("/api/consultations/questions")
+def consultation_questions():
+    return {"contraindications": CONTRAINDICATIONS, "skin_types": list(SKIN_TYPES)}
+
+
+@app.get("/api/consultations/{customer_id}")
+def consultation_history(customer_id: int):
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM consultations WHERE customer_id = ? ORDER BY id DESC", (customer_id,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["contraindications"] = json.loads(d["contraindications"] or "[]")
+        out.append(d)
+    return out
+
+
+@app.post("/api/consultations/{customer_id}")
+def save_consultation(customer_id: int, data: ConsultationIn, request: Request):
+    if data.skin_type not in SKIN_TYPES:
+        raise HTTPException(400, "Choose the customer's skin type")
+    if not data.customer_confirmed:
+        raise HTTPException(400, "The customer needs to confirm their answers are true")
+    ticks = [x for x in data.contraindications if x in CONTRAINDICATIONS]
+    outcome = data.outcome if data.outcome in ("ok", "refused", "gp_advice") else "ok"
+    if outcome == "ok" and (ticks or data.skin_type == "1"):
+        # Can't pass someone who has ticked a reason not to tan - staff must refuse or ask them to see a GP first
+        raise HTTPException(400, "This customer has a reason not to use a sunbed - choose 'Refuse' or 'See GP first'")
+    who = staff_name(request)
+    with db() as conn:
+        cust = conn.execute("SELECT id, name, shop FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        if not cust:
+            raise HTTPException(404, "Customer not found")
+        conn.execute("""INSERT INTO consultations (customer_id, staff, skin_type, medications, contraindications, outcome,
+                                                   customer_confirmed, notes) VALUES (?, ?, ?, ?, ?, ?, 1, ?)""",
+                     (customer_id, who, data.skin_type, data.medications.strip()[:500], json.dumps(ticks), outcome,
+                      data.notes.strip()[:500]))
+        # Only a passed consultation lets them tan; a refusal keeps them blocked until a new one
+        conn.execute("""UPDATE customers SET skin_type = ?, medications = ?, contraindications = ?,
+                               consultation_at = ?, consultation_by = ? WHERE id = ?""",
+                     (data.skin_type, data.medications.strip()[:500], json.dumps(ticks),
+                      now_str() if outcome == "ok" else None, who, customer_id))
+        if outcome != "ok" and tenancy.current().has("refusals"):
+            conn.execute("""INSERT INTO refusals (shop, customer_id, customer_name, reason, detail, staff)
+                            VALUES (?, ?, ?, ?, ?, ?)""",
+                         (cust["shop"], customer_id, cust["name"],
+                          "Skin type 1" if data.skin_type == "1" else "Health / medication",
+                          ("See GP first: " if outcome == "gp_advice" else "Consultation: ") + "; ".join(ticks)[:250], who))
+    audit(request, "consultation_saved", f"#{customer_id} {cust['name']}: skin type {data.skin_type}, {outcome}"
+                                         + (f", {len(ticks)} health flag(s)" if ticks else ""))
+    msg = {"ok": "Consultation saved - OK to tan", "refused": "Consultation saved - refused and logged",
+           "gp_advice": "Consultation saved - customer to see their GP before tanning"}[outcome]
+    return {"message": msg, "outcome": outcome}
+
+
+# ---------------------------------------------------------------------------
+# Compliance: bed hours and tube register
+# ---------------------------------------------------------------------------
+def tube_life_default():
+    try:
+        return max(50, min(5000, int(get_setting("tube_life_hours", "600"))))
+    except ValueError:
+        return 600
+
+
+def bed_hours_rows(conn):
+    life_default = tube_life_default()
+    out = []
+    for r in conn.execute("""SELECT r.id, r.name, r.type, r.shop, r.tube_life_hours FROM rooms r
+                             LEFT JOIN shops s ON s.name = r.shop
+                             WHERE r.active = 1 AND COALESCE(s.active, 1) = 1
+                             ORDER BY COALESCE(s.sort, 0), r.sort, r.id""").fetchall():
+        match = "(room_id = ? OR (room_id IS NULL AND room_name = ?))"
+        total = conn.execute(f"SELECT COALESCE(SUM(minutes), 0) FROM sessions WHERE {match}", (r["id"], r["name"])).fetchone()[0]
+        last = conn.execute("SELECT * FROM tube_changes WHERE room_id = ? ORDER BY changed_on DESC, id DESC LIMIT 1",
+                            (r["id"],)).fetchone()
+        since_min = total
+        if last:
+            since_min = conn.execute(f"SELECT COALESCE(SUM(minutes), 0) FROM sessions WHERE {match} AND date(created_at) >= ?",
+                                     (r["id"], r["name"], last["changed_on"])).fetchone()[0]
+        life = r["tube_life_hours"] or life_default
+        hours = round(since_min / 60, 1)
+        out.append({"room_id": r["id"], "name": r["name"], "type": r["type"], "shop": r["shop"],
+                    "total_hours": round(total / 60, 1), "hours_since_change": hours, "tube_life_hours": life,
+                    "custom_life": bool(r["tube_life_hours"]),
+                    "last_change": last["changed_on"] if last else None,
+                    "percent": min(100, round(100 * hours / life)) if life else 0,
+                    "status": "due" if hours >= life else ("soon" if hours >= life * 0.9 else "ok")})
+    return out
+
+
+@app.get("/api/bed-hours")
+def bed_hours():
+    with db() as conn:
+        rows = bed_hours_rows(conn)
+        changes = [dict(r) for r in conn.execute("SELECT * FROM tube_changes ORDER BY changed_on DESC, id DESC LIMIT 200")]
+    return {"beds": rows, "changes": changes, "tube_life_hours": tube_life_default()}
+
+
+class TubeChangeIn(BaseModel):
+    changed_on: Optional[str] = None
+    tube_type: str = ""
+    notes: str = ""
+
+
+@app.post("/api/bed-hours/{room_id}/tube-change")
+def record_tube_change(room_id: int, data: TubeChangeIn, request: Request):
+    try:
+        on = date.fromisoformat(data.changed_on) if data.changed_on else today()
+    except ValueError:
+        raise HTTPException(400, "Enter the date the tubes were changed")
+    if on > today():
+        raise HTTPException(400, "The date can't be in the future")
+    with db() as conn:
+        room = conn.execute("SELECT id, name FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if not room:
+            raise HTTPException(404, "Bed not found")
+        hrs = next((b["hours_since_change"] for b in bed_hours_rows(conn) if b["room_id"] == room_id), None)
+        conn.execute("""INSERT INTO tube_changes (room_id, room_name, changed_on, hours_at_change, tube_type, changed_by, notes)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                     (room_id, room["name"], on.isoformat(), hrs, data.tube_type.strip()[:80], staff_name(request),
+                      data.notes.strip()[:300]))
+    audit(request, "tubes_changed", f"{room['name']} on {on.isoformat()} ({hrs} h since last change)")
+    return {"message": f"Tube change recorded for {room['name']}"}
+
+
+class TubeLifeIn(BaseModel):
+    tube_life_hours: int
+    room_id: Optional[int] = None     # None = the default for every bed
+
+
+@app.put("/api/bed-hours/settings")
+def set_tube_life(data: TubeLifeIn, request: Request):
+    if not 50 <= data.tube_life_hours <= 5000:
+        raise HTTPException(400, "Tube life must be between 50 and 5000 hours (check the manufacturer's guide)")
+    with db() as conn:
+        if data.room_id:
+            conn.execute("UPDATE rooms SET tube_life_hours = ? WHERE id = ?", (data.tube_life_hours, data.room_id))
+        else:
+            conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('tube_life_hours', ?)",
+                         (str(data.tube_life_hours),))
+    audit(request, "tube_life_changed", f"{'bed #' + str(data.room_id) if data.room_id else 'all beds'}: {data.tube_life_hours} h")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Compliance: record keeping and removing old customers' personal details (UK GDPR)
+# ---------------------------------------------------------------------------
+def retention_years():
+    try:
+        return max(3, min(10, int(get_setting("retention_years", "3"))))
+    except ValueError:
+        return 3
+
+
+def inactive_customers(conn, years):
+    cutoff = (today() - timedelta(days=round(365.25 * years))).isoformat()
+    rows = conn.execute("""
+        SELECT c.id, c.customer_number, c.name, c.phone, c.shop, c.remaining_minutes, c.created_at, c.package_expires,
+               MAX(COALESCE((SELECT MAX(created_at) FROM sessions s WHERE s.customer_id = c.id), ''),
+                   COALESCE((SELECT MAX(created_at) FROM orders o WHERE o.customer_id = c.id), ''),
+                   COALESCE(c.created_at, '')) AS last_seen
+        FROM customers c WHERE c.anonymised_at IS NULL""").fetchall()
+    out = []
+    for r in rows:
+        if (r["last_seen"] or "")[:10] < cutoff and (r["remaining_minutes"] or 0) <= 0 \
+                and not (r["package_expires"] and r["package_expires"] > today().isoformat()):
+            out.append(dict(r))
+    out.sort(key=lambda r: r["last_seen"] or "")
+    return out
+
+
+@app.get("/api/retention")
+def retention_list():
+    years = retention_years()
+    with db() as conn:
+        rows = inactive_customers(conn, years)
+        done = conn.execute("SELECT COUNT(*) FROM customers WHERE anonymised_at IS NOT NULL").fetchone()[0]
+    return {"years": years, "customers": rows[:500], "count": len(rows), "already_removed": done}
+
+
+class RetentionSettings(BaseModel):
+    years: int
+
+
+@app.put("/api/retention/settings")
+def retention_settings(data: RetentionSettings, request: Request):
+    if not 3 <= data.years <= 10:
+        raise HTTPException(400, "Keep records for between 3 and 10 years")
+    set_setting("retention_years", str(data.years))
+    audit(request, "retention_changed", f"{data.years} years")
+    return {"ok": True}
+
+
+class AnonymiseIn(BaseModel):
+    customer_ids: List[int]
+
+
+@app.post("/api/retention/anonymise")
+def anonymise_customers(data: AnonymiseIn, request: Request):
+    """Remove personal details but keep the anonymous session and sales records (they're needed for the accounts
+    and for the records councils expect). Only customers inactive for the retention period can be done."""
+    years = retention_years()
+    with db() as conn:
+        allowed = {r["id"] for r in inactive_customers(conn, years)}
+        done = 0
+        for cid in data.customer_ids[:1000]:
+            if cid not in allowed:
+                continue
+            row = conn.execute("SELECT customer_number FROM customers WHERE id = ?", (cid,)).fetchone()
+            label = f"Removed customer #{row['customer_number'] or cid}"
+            conn.execute("""UPDATE customers SET name = ?, phone = NULL, email = NULL, postcode = NULL, dob = NULL,
+                                   pin_hash = NULL, pin = NULL, medications = NULL, contraindications = NULL,
+                                   marketing_email = 0, marketing_sms = 0, unsubscribe_token = NULL, anonymised_at = ?
+                            WHERE id = ?""", (label, now_str(), cid))
+            conn.execute("UPDATE sessions SET customer_name = ? WHERE customer_id = ?", (label, cid))
+            conn.execute("UPDATE refusals SET customer_name = ? WHERE customer_id = ?", (label, cid))
+            conn.execute("UPDATE consultations SET medications = NULL, notes = NULL WHERE customer_id = ?", (cid,))
+            conn.execute("UPDATE bookings SET customer_name = ?, phone = NULL WHERE customer_id = ?", (label, cid))
+            conn.execute("DELETE FROM customer_sessions WHERE customer_id = ?", (cid,))
+            done += 1
+    audit(request, "customers_anonymised", f"{done} customer(s) inactive {years}+ years")
+    return {"message": f"Personal details removed for {done} customer(s)", "done": done}
+
+
+# ---------------------------------------------------------------------------
+# Security: 2-step sign-in (authenticator app)
+# ---------------------------------------------------------------------------
+@app.get("/api/2fa")
+def twofa_status(request: Request):
+    u = staff_of(request)
+    with db() as conn:
+        row = conn.execute("SELECT totp_secret, totp_recovery FROM staff_users WHERE id = ?", (u["id"],)).fetchone()
+    return {"enabled": bool(row and row["totp_secret"]), "required": two_factor_required(),
+            "recovery_left": len(json.loads(row["totp_recovery"] or "[]")) if row and row["totp_secret"] else 0,
+            "role": u.get("role")}
+
+
+@app.post("/api/2fa/start")
+def twofa_start(request: Request):
+    u = staff_of(request)
+    secret = security.new_totp_secret()
+    with db() as conn:
+        conn.execute("UPDATE staff_users SET totp_pending = ? WHERE id = ?", (secret, u["id"]))
+    uri = security.totp_uri(secret, u["username"], f"{TEN.name} staff")
+    return {"secret": " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), "qr": security.qr_svg_data_uri(uri)}
+
+
+class TwoFactorCode(BaseModel):
+    code: str
+
+
+@app.post("/api/2fa/confirm")
+def twofa_confirm(data: TwoFactorCode, request: Request):
+    u = staff_of(request)
+    with db() as conn:
+        row = conn.execute("SELECT totp_pending FROM staff_users WHERE id = ?", (u["id"],)).fetchone()
+        if not row or not row["totp_pending"]:
+            raise HTTPException(400, "Start the set-up again")
+        if not security.verify_totp(row["totp_pending"], data.code):
+            raise HTTPException(400, "That code isn't right - type the 6 digits the app shows now")
+        codes = security.new_recovery_codes()
+        conn.execute("""UPDATE staff_users SET totp_secret = totp_pending, totp_pending = NULL, totp_recovery = ?
+                        WHERE id = ?""", (json.dumps([hash_secret(c.replace("-", "")) for c in codes]), u["id"]))
+    audit(request, "2fa_enabled", u["username"])
+    return {"message": "2-step sign-in is on", "recovery_codes": codes}
+
+
+class PasswordOnly(BaseModel):
+    password: str
+
+
+@app.post("/api/2fa/disable")
+def twofa_disable(data: PasswordOnly, request: Request):
+    u = staff_of(request)
+    if u.get("role") == "admin" and two_factor_required():
+        raise HTTPException(400, "2-step sign-in is compulsory for managers at your salon")
+    with db() as conn:
+        row = conn.execute("SELECT password_hash FROM staff_users WHERE id = ?", (u["id"],)).fetchone()
+        if not verify_secret(data.password, row["password_hash"]):
+            raise HTTPException(400, "Wrong password")
+        conn.execute("UPDATE staff_users SET totp_secret = NULL, totp_pending = NULL, totp_recovery = NULL WHERE id = ?",
+                     (u["id"],))
+    audit(request, "2fa_disabled", u["username"])
+    return {"message": "2-step sign-in is off"}
+
+
+class TwoFactorSettings(BaseModel):
+    require_managers: bool
+
+
+@app.put("/api/2fa/settings")
+def twofa_settings(data: TwoFactorSettings, request: Request):
+    require_admin(request)
+    u = staff_of(request)
+    if data.require_managers and not u.get("has_2fa"):
+        raise HTTPException(400, "Turn on 2-step sign-in for your own account first")
+    set_setting("require_2fa_managers", "1" if data.require_managers else "0")
+    audit(request, "2fa_requirement_changed", "managers must use it" if data.require_managers else "optional")
+    return {"ok": True}
+
+
+@app.post("/api/2fa/reset/{staff_id}")
+def twofa_reset(staff_id: int, request: Request):
+    """For a lost phone: a manager turns 2-step sign-in off for someone so they can set it up again."""
+    require_admin(request)
+    with db() as conn:
+        row = conn.execute("SELECT username FROM staff_users WHERE id = ?", (staff_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Staff member not found")
+        conn.execute("UPDATE staff_users SET totp_secret = NULL, totp_pending = NULL, totp_recovery = NULL WHERE id = ?",
+                     (staff_id,))
+        conn.execute("DELETE FROM staff_sessions WHERE user_id = ?", (staff_id,))
+    audit(request, "2fa_reset", row["username"])
+    return {"message": f"2-step sign-in reset for {row['username']} - they set it up again next time they sign in"}
+
+
+# ---------------------------------------------------------------------------
+# Sales: online bed booking
+# ---------------------------------------------------------------------------
+BED_TYPES = ("Stand-up", "Lay-down")
+
+
+def booking_settings():
+    def num(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(get_setting(key, str(default)))))
+        except ValueError:
+            return default
+    return {"slot_minutes": num("booking_slot_minutes", 15, 5, 60),
+            "days_ahead": num("booking_days_ahead", 14, 1, 60),
+            "clean_minutes": num("booking_clean_minutes", 5, 0, 30),
+            "min_notice_minutes": num("booking_min_notice", 30, 0, 1440)}
+
+
+def shop_open_times(conn, shop):
+    row = conn.execute("SELECT open_times FROM shops WHERE name = ?", (shop,)).fetchone()
+    try:
+        return json.loads(row["open_times"]) if row and row["open_times"] else DEFAULT_OPEN_TIMES
+    except ValueError:
+        return DEFAULT_OPEN_TIMES
+
+
+def _hm(s):
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def free_slots(conn, shop, day: date, bed_type, minutes, ignore_booking=None):
+    """Start times on `day` when a bed of `bed_type` at `shop` is free for `minutes` (+ cleaning)."""
+    st = booking_settings()
+    times = shop_open_times(conn, shop).get(str(day.weekday()))
+    if not times:
+        return []
+    beds = conn.execute("SELECT COUNT(*) FROM rooms WHERE active = 1 AND shop = ?" + (" AND type = ?" if bed_type else ""),
+                        (shop, bed_type) if bed_type else (shop,)).fetchone()[0]
+    if not beds:
+        return []
+    open_m, close_m = _hm(times[0]), _hm(times[1])
+    need = minutes + st["clean_minutes"]
+    sql = "SELECT id, start_at, minutes FROM bookings WHERE shop = ? AND status = 'booked' AND substr(start_at, 1, 10) = ?"
+    args = [shop, day.isoformat()]
+    if bed_type:
+        sql += " AND bed_type = ?"
+        args.append(bed_type)
+    taken = [(_hm(b["start_at"][11:16]), _hm(b["start_at"][11:16]) + b["minutes"] + st["clean_minutes"])
+             for b in conn.execute(sql, args).fetchall() if b["id"] != ignore_booking]
+    now = datetime.now(_UK) if _UK else datetime.now()
+    earliest = (now.hour * 60 + now.minute + st["min_notice_minutes"]) if day == now.date() else -1
+    out = []
+    t = open_m
+    while t + need <= close_m:
+        if t >= earliest:
+            overlap = sum(1 for a, b in taken if a < t + need and t < b)
+            if overlap < beds:
+                out.append(f"{t // 60:02d}:{t % 60:02d}")
+        t += st["slot_minutes"]
+    return out
+
+
+def check_booking_request(conn, shop, day_s, time_s, bed_type, minutes, ignore_booking=None):
+    if shop not in TEN.shops:
+        raise HTTPException(400, "Choose a salon")
+    if bed_type and bed_type not in BED_TYPES:
+        raise HTTPException(400, "Choose a bed type")
+    if not 1 <= int(minutes or 0) <= TEN.max_session_minutes:
+        raise HTTPException(400, f"Session length must be 1-{TEN.max_session_minutes} minutes")
+    try:
+        day = date.fromisoformat(day_s)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a date")
+    if day < today() or day > today() + timedelta(days=booking_settings()["days_ahead"]):
+        raise HTTPException(400, f"Bookings can be made up to {booking_settings()['days_ahead']} days ahead")
+    if time_s not in free_slots(conn, shop, day, bed_type, int(minutes), ignore_booking):
+        raise HTTPException(409, "Sorry, that time has just gone - please pick another")
+    return f"{day.isoformat()} {time_s}"
+
+
+@app.get("/api/public/booking-slots")
+def public_booking_slots(shop: str, day: str, minutes: int = 12, bed_type: str = ""):
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(400, "Choose a date")
+    if shop not in TEN.shops:
+        raise HTTPException(400, "Choose a salon")
+    if d < today() or d > today() + timedelta(days=booking_settings()["days_ahead"]):
+        return {"slots": []}
+    with db() as conn:
+        return {"slots": free_slots(conn, shop, d, bed_type or None, max(1, min(minutes, TEN.max_session_minutes)))}
+
+
+@app.get("/api/public/brand")
+def public_brand(request: Request):
+    """Name of the salon business and which customer features it has (for the customer page)."""
+    t = request.state.tenant
+    if t is None:
+        return {"name": None, "salon_needed": True}
+    with db() as conn:
+        shops = shop_rows(conn, include_closed=False)
+        beds = {s["name"]: sorted({r["type"] for r in conn.execute(
+            "SELECT DISTINCT type FROM rooms WHERE active = 1 AND shop = ?", (s["name"],)).fetchall() if r["type"]})
+            for s in shops}
+    return {"name": t.name, "slug": t.slug, "booking": t.has("online_booking"),
+            "card_payments": t.has("card_payments") and stripe_ready(),
+            "max_session_minutes": TEN.max_session_minutes, "days_ahead": booking_settings()["days_ahead"],
+            "bed_types": beds, "minutes_valid_months": TEN.minutes_valid_months}
+
+
+class CustomerBookingIn(BaseModel):
+    shop: str
+    day: str
+    time: str
+    minutes: int
+    bed_type: Optional[str] = None
+
+
+@app.get("/api/customer/bookings")
+def customer_bookings(request: Request):
+    cid = load_customer_session(request)
+    if not cid:
+        raise HTTPException(401, "Please log in")
+    with db() as conn:
+        rows = conn.execute("""SELECT id, shop, bed_type, start_at, minutes, status FROM bookings
+                               WHERE customer_id = ? AND start_at >= ? AND status = 'booked' ORDER BY start_at""",
+                            (cid, today().isoformat())).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/customer/bookings")
+def customer_book(data: CustomerBookingIn, request: Request):
+    cid = load_customer_session(request)
+    if not cid:
+        raise HTTPException(401, "Please log in")
+    if not signup_limiter.hit(f"book|{TEN.slug}|{cid}"):
+        raise HTTPException(429, "Too many bookings - please call the salon")
+    with db() as conn:
+        cust = conn.execute("SELECT name, phone, skin_type FROM customers WHERE id = ?", (cid,)).fetchone()
+        if tenancy.current().has("skin1_block") and cust["skin_type"] == "1":
+            raise HTTPException(400, "Please speak to the salon before booking a sunbed.")
+        upcoming = conn.execute("""SELECT COUNT(*) FROM bookings WHERE customer_id = ? AND status = 'booked'
+                                   AND start_at >= ?""", (cid, uk_now_str())).fetchone()[0]
+        if upcoming >= 3:
+            raise HTTPException(400, "You already have 3 bookings coming up. Cancel one to book another.")
+        same_day = conn.execute("""SELECT COUNT(*) FROM bookings WHERE customer_id = ? AND status = 'booked'
+                                   AND substr(start_at, 1, 10) = ?""", (cid, data.day)).fetchone()[0]
+        if same_day:
+            raise HTTPException(400, "You already have a booking that day. Sunbeds shouldn't be used more than once in 24 hours.")
+        start = check_booking_request(conn, data.shop, data.day, data.time, data.bed_type, data.minutes)
+        conn.execute("""INSERT INTO bookings (customer_id, customer_name, phone, shop, bed_type, start_at, minutes, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'online')""",
+                     (cid, cust["name"], cust["phone"], data.shop, data.bed_type, start, data.minutes))
+        conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (NULL, 'booking_online', ?, ?)",
+                     (f"{cust['name']} {data.shop} {start} {data.minutes} min", client_ip(request)))
+    return {"message": f"Booked: {data.shop}, {ukdate_time(start)} for {data.minutes} min"}
+
+
+@app.delete("/api/customer/bookings/{booking_id}")
+def customer_cancel_booking(booking_id: int, request: Request):
+    cid = load_customer_session(request)
+    if not cid:
+        raise HTTPException(401, "Please log in")
+    with db() as conn:
+        n = conn.execute("""UPDATE bookings SET status = 'cancelled', updated_at = ?, note = 'Cancelled by customer'
+                            WHERE id = ? AND customer_id = ? AND status = 'booked'""",
+                         (now_str(), booking_id, cid)).rowcount
+    if not n:
+        raise HTTPException(404, "Booking not found")
+    return {"message": "Booking cancelled"}
+
+
+def ukdate_time(s):
+    try:
+        d = datetime.strptime(s, "%Y-%m-%d %H:%M")
+        return d.strftime("%a %d %b at %H:%M")
+    except ValueError:
+        return s
+
+
+@app.get("/api/bookings")
+def staff_bookings(day: str = None, shop: str = None):
+    d = day or today().isoformat()
+    sql = """SELECT b.*, c.customer_number FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id
+             WHERE substr(b.start_at, 1, 10) = ?"""
+    args = [d]
+    if shop and shop != "all":
+        sql += " AND b.shop = ?"
+        args.append(shop)
+    with db() as conn:
+        rows = conn.execute(sql + " ORDER BY b.start_at, b.id", args).fetchall()
+        st = booking_settings()
+        shops = [{"name": s["name"], "open_times": shop_open_times(conn, s["name"])} for s in shop_rows(conn, include_closed=False)]
+    return {"day": d, "bookings": [dict(r) for r in rows], "settings": st, "shops": shops}
+
+
+class StaffBookingIn(BaseModel):
+    customer_id: int
+    shop: str
+    day: str
+    time: str
+    minutes: int
+    bed_type: Optional[str] = None
+
+
+@app.post("/api/bookings")
+def staff_book(data: StaffBookingIn, request: Request):
+    with db() as conn:
+        cust = conn.execute("SELECT name, phone FROM customers WHERE id = ?", (data.customer_id,)).fetchone()
+        if not cust:
+            raise HTTPException(404, "Customer not found")
+        start = check_booking_request(conn, data.shop, data.day, data.time, data.bed_type, data.minutes)
+        conn.execute("""INSERT INTO bookings (customer_id, customer_name, phone, shop, bed_type, start_at, minutes, source, staff)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'staff', ?)""",
+                     (data.customer_id, cust["name"], cust["phone"], data.shop, data.bed_type, start, data.minutes,
+                      staff_name(request)))
+    audit(request, "booking_made", f"{cust['name']} {data.shop} {start}")
+    return {"message": f"Booked {cust['name']} - {ukdate_time(start)}"}
+
+
+class BookingStatus(BaseModel):
+    status: str      # arrived | no_show | cancelled
+
+
+@app.post("/api/bookings/{booking_id}/status")
+def booking_status(booking_id: int, data: BookingStatus, request: Request):
+    if data.status not in ("arrived", "no_show", "cancelled", "booked"):
+        raise HTTPException(400, "Unknown status")
+    with db() as conn:
+        b = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+        if not b:
+            raise HTTPException(404, "Booking not found")
+        conn.execute("UPDATE bookings SET status = ?, updated_at = ?, staff = ? WHERE id = ?",
+                     (data.status, now_str(), staff_name(request), booking_id))
+        msg = {"arrived": "Marked as arrived", "no_show": "Marked as no-show", "cancelled": "Booking cancelled",
+               "booked": "Booking put back"}[data.status]
+        if data.status == "arrived" and b["customer_id"]:
+            # Put them on the waiting list for the next free bed at that salon, ready for one-press start
+            pkg = package_status(conn, b["customer_id"])
+            use_pkg = 1 if pkg["package_active"] and pkg["package_left_today"] >= b["minutes"] else 0
+            conn.execute("""INSERT INTO waitlist (room_id, customer_id, customer_name, shop, minutes, use_package)
+                            VALUES (NULL, ?, ?, ?, ?, ?)""",
+                         (b["customer_id"], b["customer_name"], b["shop"], b["minutes"], use_pkg))
+            msg = f"{b['customer_name']} added to the waiting list for the next free bed at {b['shop']}"
+    audit(request, "booking_" + data.status, f"#{booking_id} {b['customer_name']} {b['start_at']}")
+    return {"message": msg}
+
+
+class BookingSettingsIn(BaseModel):
+    slot_minutes: int
+    days_ahead: int
+    clean_minutes: int
+    min_notice_minutes: int
+    open_times: dict = {}      # salon name -> {"0": ["09:00", "21:00"] or null, ...}
+
+
+@app.put("/api/bookings/settings")
+def save_booking_settings(data: BookingSettingsIn, request: Request):
+    require_admin(request)
+    checks = [("slot_minutes", 5, 60), ("days_ahead", 1, 60), ("clean_minutes", 0, 30), ("min_notice_minutes", 0, 1440)]
+    for k, lo, hi in checks:
+        if not lo <= getattr(data, k) <= hi:
+            raise HTTPException(400, f"{k.replace('_', ' ').capitalize()} must be {lo}-{hi}")
+    keys = {"slot_minutes": "booking_slot_minutes", "days_ahead": "booking_days_ahead",
+            "clean_minutes": "booking_clean_minutes", "min_notice_minutes": "booking_min_notice"}
+    with db() as conn:
+        for k, sk in keys.items():
+            conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (sk, str(getattr(data, k))))
+        for shop, times in (data.open_times or {}).items():
+            if shop not in TEN.all_shops:
+                continue
+            clean = {}
+            for day in range(7):
+                v = (times or {}).get(str(day))
+                if v and len(v) == 2 and all(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", x or "") for x in v) and v[0] < v[1]:
+                    clean[str(day)] = [v[0], v[1]]
+                else:
+                    clean[str(day)] = None
+            conn.execute("UPDATE shops SET open_times = ? WHERE name = ?", (json.dumps(clean), shop))
+    audit(request, "booking_settings_changed")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Sales: gift vouchers
+# ---------------------------------------------------------------------------
+VOUCHER_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O or 1/I mix-ups
+
+
+def new_voucher_code(conn):
+    while True:
+        code = "GV-" + "".join(secrets.choice(VOUCHER_CHARS) for _ in range(4)) + "-" + \
+               "".join(secrets.choice(VOUCHER_CHARS) for _ in range(4))
+        if not conn.execute("SELECT 1 FROM vouchers WHERE code = ?", (code,)).fetchone():
+            return code
+
+
+def clean_code(code):
+    c = re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+    if c.startswith("GV"):
+        c = c[2:]
+    return f"GV-{c[:4]}-{c[4:8]}" if len(c) == 8 else (code or "").strip().upper()
+
+
+def voucher_row(conn, code):
+    v = conn.execute("SELECT * FROM vouchers WHERE code = ?", (clean_code(code),)).fetchone()
+    if not v:
+        raise HTTPException(404, "No voucher with that code")
+    d = dict(v)
+    if d["status"] == "active" and d["expires_on"] and d["expires_on"] < today().isoformat():
+        d["status"] = "expired"
+    return d
+
+
+class VoucherIn(BaseModel):
+    value: float
+    bought_by: str = ""
+    recipient: str = ""
+    payment_method: str = "Card"
+    shop: Optional[str] = None
+    expires_months: int = 12
+
+
+@app.post("/api/vouchers")
+def sell_voucher(data: VoucherIn, request: Request):
+    if not 1 <= data.value <= 1000:
+        raise HTTPException(400, "Voucher value must be £1 to £1,000")
+    if not 6 <= data.expires_months <= 60:
+        raise HTTPException(400, "Vouchers should last 6 to 60 months")
+    if data.payment_method not in ("Card", "Cash"):
+        raise HTTPException(400, "Choose how it was paid for")
+    shop = data.shop if data.shop in TEN.shops else None
+    with db() as conn:
+        code = new_voucher_code(conn)
+        expires = add_months(today(), data.expires_months).isoformat()
+        # The money is taken today, so it's a sale today (redeeming it later doesn't count as takings again)
+        conn.execute("""INSERT INTO orders (customer_id, total, discount, payment_method, items, shop, staff)
+                        VALUES (NULL, ?, 0, ?, ?, ?, ?)""",
+                     (round(data.value, 2), data.payment_method, f"Gift voucher {code}", shop or "Unknown", staff_name(request)))
+        order_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute("""INSERT INTO vouchers (code, value, balance, bought_by, recipient, sold_by, shop, payment_method,
+                                              expires_on, order_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (code, round(data.value, 2), round(data.value, 2), data.bought_by.strip()[:80], data.recipient.strip()[:80],
+                      staff_name(request), shop, data.payment_method, expires, order_id))
+    audit(request, "voucher_sold", f"{code} £{data.value:.2f} ({data.payment_method})")
+    return {"code": code, "expires_on": expires, "message": f"Voucher {code} sold - £{data.value:.2f}"}
+
+
+@app.get("/api/vouchers")
+def list_vouchers(q: str = ""):
+    with db() as conn:
+        if q.strip():
+            like = f"%{q.strip()}%"
+            rows = conn.execute("""SELECT * FROM vouchers WHERE code LIKE ? OR bought_by LIKE ? OR recipient LIKE ?
+                                   ORDER BY id DESC LIMIT 100""", (like.upper(), like, like)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM vouchers ORDER BY id DESC LIMIT 100").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if d["status"] == "active" and d["expires_on"] and d["expires_on"] < today().isoformat():
+                d["status"] = "expired"
+            out.append(d)
+        outstanding = conn.execute("""SELECT COALESCE(SUM(balance), 0), COUNT(*) FROM vouchers
+                                      WHERE status = 'active' AND balance > 0 AND (expires_on IS NULL OR expires_on >= ?)""",
+                                   (today().isoformat(),)).fetchone()
+    return {"vouchers": out, "outstanding_value": round(outstanding[0], 2), "outstanding_count": outstanding[1]}
+
+
+@app.get("/api/vouchers/{code}")
+def get_voucher(code: str):
+    with db() as conn:
+        v = voucher_row(conn, code)
+        v["uses"] = [dict(u) for u in conn.execute(
+            """SELECT u.*, c.name AS customer_name FROM voucher_uses u LEFT JOIN customers c ON c.id = u.customer_id
+               WHERE voucher_id = ? ORDER BY u.id""", (v["id"],)).fetchall()]
+    return v
+
+
+class VoucherRedeem(BaseModel):
+    customer_id: int
+    product_id: int
+    shop: Optional[str] = None
+
+
+@app.post("/api/vouchers/{code}/redeem")
+def redeem_voucher(code: str, data: VoucherRedeem, request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        v = voucher_row(conn, code)
+        if v["status"] != "active":
+            raise HTTPException(400, f"This voucher is {v['status']}")
+        p = c.execute("SELECT name, price FROM products WHERE id = ? AND active = 1 AND archived = 0", (data.product_id,)).fetchone()
+        if not p:
+            raise HTTPException(400, "That course isn't available")
+        if p["price"] > v["balance"] + 0.001:
+            raise HTTPException(400, f"{p['name']} costs £{p['price']:.2f} but the voucher only has £{v['balance']:.2f} left. "
+                                     "Choose a cheaper course, or take the difference as a normal sale.")
+        r = place_order(c, data.customer_id, [(data.product_id, 1)], 0, f"Gift voucher {v['code']} (£{p['price']:.2f})",
+                        data.shop, staff_name(request), total_override=0)
+        left = round(v["balance"] - p["price"], 2)
+        c.execute("UPDATE vouchers SET balance = ?, status = ? WHERE id = ?", (left, "used" if left <= 0.004 else "active", v["id"]))
+        c.execute("INSERT INTO voucher_uses (voucher_id, amount, customer_id, order_id, staff, items) VALUES (?, ?, ?, ?, ?, ?)",
+                  (v["id"], p["price"], data.customer_id, r["order_id"], staff_name(request), p["name"]))
+    audit(request, "voucher_redeemed", f"{v['code']}: {p['name']} £{p['price']:.2f} for customer #{data.customer_id}, £{left:.2f} left")
+    return {"message": f"{p['name']} added from voucher {v['code']} - £{left:.2f} left on it", "balance": left}
+
+
+@app.post("/api/vouchers/{code}/void")
+def void_voucher(code: str, request: Request):
+    require_admin(request)
+    with db() as conn:
+        v = voucher_row(conn, code)
+        conn.execute("UPDATE vouchers SET status = 'void' WHERE id = ?", (v["id"],))
+    audit(request, "voucher_voided", f"{v['code']} (£{v['balance']:.2f} left)")
+    return {"message": f"Voucher {v['code']} cancelled"}
+
+
+@app.get("/api/vouchers/{code}/print")
+def print_voucher(code: str):
+    with db() as conn:
+        v = voucher_row(conn, code)
+        shops = shop_rows(conn, include_closed=False)
+    where = " · ".join(html.escape(" ".join(x for x in (s["name"], s["address"] or "") if x)) for s in shops)
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><title>Gift voucher {html.escape(v['code'])}</title>
+<link rel="stylesheet" href="/static/css/voucher.css"></head><body>
+<div class="voucher"><div class="v-brand">{html.escape(TEN.name)}</div><div class="v-title">Gift voucher</div>
+<div class="v-value">£{v['value']:.2f}</div>
+{f'<div class="v-to">For {html.escape(v["recipient"])}</div>' if v["recipient"] else ''}
+<div class="v-code">{html.escape(v['code'])}</div>
+<div class="v-small">Valid until {date.fromisoformat(v['expires_on']).strftime('%d/%m/%Y') if v['expires_on'] else '—'}.
+Use towards any course or package. Bring this voucher or quote the code. Not exchangeable for cash.
+Customers must be 18 or over and show photo ID.</div>
+<div class="v-small">{where}</div></div>
+<p class="no-print"><button id="printBtn">Print voucher</button></p>
+<script src="/static/js/print-log.js"></script></body></html>""")
+
+
+# ---------------------------------------------------------------------------
+# Sales: unused minutes report (what customers have paid for but not used yet)
+# ---------------------------------------------------------------------------
+@app.get("/api/reports/minutes")
+def minutes_report():
+    t = today().isoformat()
+    year_ago = (today() - timedelta(days=365)).isoformat()
+    with db() as conn:
+        live = "minutes_left > 0 AND expires_on > ?"
+        total = conn.execute(f"SELECT COALESCE(SUM(minutes_left), 0), COUNT(DISTINCT customer_id) FROM minute_batches WHERE {live}",
+                             (t,)).fetchone()
+        # What a minute has sold for over the last year (paid courses only)
+        paid = conn.execute("""SELECT COALESCE(SUM(o.total), 0), COALESCE(SUM(b.minutes_added), 0)
+                               FROM orders o JOIN (SELECT order_id, SUM(minutes_added) AS minutes_added FROM minute_batches
+                                                   WHERE order_id IS NOT NULL GROUP BY order_id) b ON b.order_id = o.id
+                               WHERE o.total > 0 AND date(o.created_at) >= ?""", (year_ago,)).fetchone()
+        per_min = round(paid[0] / paid[1], 4) if paid[1] else 0
+        by_shop = [dict(r) for r in conn.execute("""SELECT COALESCE(c.shop, 'No salon') AS shop, SUM(b.minutes_left) AS minutes,
+                                                    COUNT(DISTINCT b.customer_id) AS customers
+                                                    FROM minute_batches b JOIN customers c ON c.id = b.customer_id
+                                                    WHERE b.minutes_left > 0 AND b.expires_on > ?
+                                                    GROUP BY c.shop ORDER BY minutes DESC""", (t,)).fetchall()]
+        expiring = []
+        for days in (30, 60, 90):
+            until = (today() + timedelta(days=days)).isoformat()
+            m = conn.execute("SELECT COALESCE(SUM(minutes_left), 0), COUNT(DISTINCT customer_id) FROM minute_batches "
+                             "WHERE minutes_left > 0 AND expires_on > ? AND expires_on <= ?", (t, until)).fetchone()
+            expiring.append({"days": days, "minutes": m[0], "customers": m[1]})
+        expired_year = conn.execute("SELECT COALESCE(SUM(expired_minutes), 0) FROM minute_batches WHERE date(expired_at) >= ?",
+                                    (year_ago,)).fetchone()[0]
+        owed = conn.execute("SELECT COALESCE(SUM(owed_minutes), 0), COUNT(*) FROM customers WHERE owed_minutes > 0").fetchone()
+        pkgs = conn.execute("SELECT COUNT(*) FROM customers WHERE package_expires > ?", (t,)).fetchone()[0]
+        vouchers = None
+        if tenancy.current().has("gift_vouchers"):
+            v = conn.execute("""SELECT COALESCE(SUM(balance), 0), COUNT(*) FROM vouchers WHERE status = 'active' AND balance > 0
+                                AND (expires_on IS NULL OR expires_on >= ?)""", (t,)).fetchone()
+            vouchers = {"value": round(v[0], 2), "count": v[1]}
+        top = [dict(r) for r in conn.execute(f"""SELECT c.id, c.customer_number, c.name, c.shop, SUM(b.minutes_left) AS minutes,
+                                                MIN(b.expires_on) AS next_expiry
+                                                FROM minute_batches b JOIN customers c ON c.id = b.customer_id
+                                                WHERE b.minutes_left > 0 AND b.expires_on > ?
+                                                GROUP BY c.id ORDER BY minutes DESC LIMIT 25""", (t,)).fetchall()]
+    return {"minutes": total[0], "customers": total[1], "price_per_minute": per_min,
+            "value": round(total[0] * per_min, 2), "by_shop": by_shop, "expiring": expiring,
+            "expired_last_year": expired_year, "owed_minutes": owed[0], "owed_customers": owed[1],
+            "active_packages": pkgs, "vouchers": vouchers, "top": top}
+
+
+# ---------------------------------------------------------------------------
+# Sales: online card payments with the salon's own Stripe account
+# ---------------------------------------------------------------------------
+STRIPE_API = "https://api.stripe.com/v1"
+
+
+def stripe_ready():
+    return bool(get_setting("stripe_secret_key", "") and get_setting("stripe_webhook_secret", ""))
+
+
+class StripeSettings(BaseModel):
+    secret_key: str = ""
+    webhook_secret: str = ""
+
+
+@app.get("/api/stripe/settings")
+def get_stripe_settings(request: Request):
+    key = get_setting("stripe_secret_key", "")
+    return {"has_key": bool(key), "test_mode": key.startswith(("sk_test_", "rk_test_")),
+            "has_webhook": bool(get_setting("stripe_webhook_secret", "")),
+            "webhook_url": f"{site_url(request)}/api/stripe/webhook?salon={TEN.slug}",
+            "events": ["checkout.session.completed"]}
+
+
+@app.post("/api/stripe/settings")
+def save_stripe_settings(data: StripeSettings, request: Request):
+    key, wh = data.secret_key.strip(), data.webhook_secret.strip()
+    if key and not re.fullmatch(r"(sk|rk)_(test|live)_[A-Za-z0-9]{10,}", key):
+        raise HTTPException(400, "That doesn't look like a Stripe secret key (it starts sk_live_ or sk_test_)")
+    if wh and not re.fullmatch(r"whsec_[A-Za-z0-9]{10,}", wh):
+        raise HTTPException(400, "That doesn't look like a Stripe webhook signing secret (it starts whsec_)")
+    if key:
+        set_setting("stripe_secret_key", key)
+    if wh:
+        set_setting("stripe_webhook_secret", wh)
+    audit(request, "stripe_settings_changed", "key" if key else "" + (" webhook" if wh else ""))
+    return {"message": "Stripe settings saved"}
+
+
+def online_products(conn):
+    return [dict(r) for r in conn.execute("""SELECT id, name, price, category, minutes FROM products
+                                             WHERE active = 1 AND archived = 0 AND online = 1 AND category != 'session'
+                                             ORDER BY sort, id""").fetchall()]
+
+
+@app.get("/api/public/shop-products")
+def public_shop_products():
+    if not stripe_ready():
+        return {"products": [], "ready": False}
+    with db() as conn:
+        return {"products": online_products(conn), "ready": True}
+
+
+class BuyIn(BaseModel):
+    product_id: int
+
+
+def stripe_post(path, fields):
+    key = get_setting("stripe_secret_key", "")
+    body = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(STRIPE_API + path, data=body, method="POST",
+                                 headers={"Authorization": f"Bearer {key}",
+                                          "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("message", "")
+        except Exception:
+            msg = ""
+        raise HTTPException(502, f"Card payments aren't working right now{': ' + msg if msg else ''}. Please pay in the salon.")
+    except (urllib.error.URLError, TimeoutError):
+        raise HTTPException(502, "Couldn't reach the card payment service. Please try again or pay in the salon.")
+
+
+@app.post("/api/customer/buy")
+def customer_buy(data: BuyIn, request: Request):
+    cid = load_customer_session(request)
+    if not cid:
+        raise HTTPException(401, "Please log in")
+    if not stripe_ready():
+        raise HTTPException(400, "Online payments aren't set up yet - please pay in the salon")
+    with db() as conn:
+        p = next((x for x in online_products(conn) if x["id"] == data.product_id), None)
+        if not p:
+            raise HTTPException(400, "That course can't be bought online")
+        conn.execute("INSERT INTO online_payments (customer_id, product_id, amount) VALUES (?, ?, ?)", (cid, p["id"], p["price"]))
+        pay_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    base = site_url(request)
+    session = stripe_post("/checkout/sessions", {
+        "mode": "payment",
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "gbp",
+        "line_items[0][price_data][unit_amount]": str(int(round(p["price"] * 100))),
+        "line_items[0][price_data][product_data][name]": f"{p['name']} - {TEN.name}",
+        "success_url": f"{base}/customer?salon={TEN.slug}&paid=1",
+        "cancel_url": f"{base}/customer?salon={TEN.slug}&paid=0",
+        "client_reference_id": str(pay_id),
+        "metadata[salon]": TEN.slug, "metadata[payment_id]": str(pay_id),
+        "metadata[customer_id]": str(cid), "metadata[product_id]": str(p["id"]),
+    })
+    with db() as conn:
+        conn.execute("UPDATE online_payments SET stripe_session_id = ? WHERE id = ?", (session.get("id"), pay_id))
+    return {"url": session.get("url")}
+
+
+def stripe_signature_ok(payload: bytes, header: str, secret: str, tolerance=300) -> bool:
+    parts = {}
+    for item in (header or "").split(","):
+        k, _, v = item.partition("=")
+        parts.setdefault(k.strip(), []).append(v.strip())
+    try:
+        ts = int(parts.get("t", ["0"])[0])
+    except ValueError:
+        return False
+    if abs(time.time() - ts) > tolerance:
+        return False
+    expected = hmac_sha256(secret, f"{ts}.".encode() + payload)
+    return any(secrets.compare_digest(expected, sig) for sig in parts.get("v1", []))
+
+
+def hmac_sha256(secret, msg):
+    import hmac as _hmac
+    return _hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
+
+
+@app.post("/api/stripe/webhook")
+async def stripe_webhook(request: Request):
+    """Stripe tells us a payment went through; the course is then added to the customer's account (once)."""
+    payload = await request.body()
+    try:
+        event = json.loads(payload.decode())
+    except ValueError:
+        return JSONResponse({"detail": "bad payload"}, status_code=400)
+    obj = (event.get("data") or {}).get("object") or {}
+    slug = (obj.get("metadata") or {}).get("salon") or request.query_params.get("salon")
+    t = tenancy.get(slug)
+    if not t or not t.active or not t.has("card_payments"):
+        return JSONResponse({"detail": "unknown salon"}, status_code=400)
+    tok = tenancy.use(t)
+    try:
+        secret = get_setting("stripe_webhook_secret", "")
+        if not secret or not stripe_signature_ok(payload, request.headers.get("stripe-signature", ""), secret):
+            return JSONResponse({"detail": "bad signature"}, status_code=400)
+        if event.get("type") != "checkout.session.completed" or obj.get("payment_status") != "paid":
+            return {"ok": True, "ignored": True}
+        return fulfil_online_payment(obj)
+    finally:
+        tenancy.reset(tok)
+
+
+def fulfil_online_payment(obj):
+    md = obj.get("metadata") or {}
+    try:
+        pay_id = int(md.get("payment_id") or obj.get("client_reference_id"))
+    except (TypeError, ValueError):
+        return JSONResponse({"detail": "no payment id"}, status_code=400)
+    with db() as conn:
+        c = conn.cursor()
+        pay = c.execute("SELECT * FROM online_payments WHERE id = ?", (pay_id,)).fetchone()
+        if not pay:
+            return JSONResponse({"detail": "unknown payment"}, status_code=400)
+        if pay["status"] == "paid":
+            return {"ok": True, "already": True}       # Stripe can send the same event twice
+        paid = (obj.get("amount_total") or 0) / 100
+        if abs(paid - (pay["amount"] or 0)) > 0.009:
+            c.execute("UPDATE online_payments SET status = 'amount_mismatch' WHERE id = ?", (pay_id,))
+            c.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (NULL, 'online_payment_problem', ?, 'stripe')",
+                      (f"payment #{pay_id}: paid £{paid:.2f}, expected £{pay['amount']:.2f} - check in Stripe",))
+            return {"ok": True, "problem": "amount"}
+        cust = c.execute("SELECT shop FROM customers WHERE id = ?", (pay["customer_id"],)).fetchone()
+        r = place_order(c, pay["customer_id"], [(pay["product_id"], 1)], 0, "Online card (Stripe)",
+                        cust["shop"] if cust else None, "Online", total_override=paid)
+        c.execute("UPDATE online_payments SET status = 'paid', completed_at = ?, order_id = ?, stripe_session_id = ? WHERE id = ?",
+                  (now_str(), r["order_id"], obj.get("id") or pay["stripe_session_id"], pay_id))
+        c.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (NULL, 'online_payment', ?, 'stripe')",
+                  (f"customer #{pay['customer_id']}: {r['items']} £{paid:.2f}",))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Feature info for the staff screens
+# ---------------------------------------------------------------------------
+@app.get("/api/features")
+def features_for_staff():
+    t = tenancy.current()
+    return {"name": t.name, "slug": t.slug, "features": sorted(t.features),
+            "labels": {k: v[1] for k, v in tenancy.FEATURES.items()}}
 
 
 # ---------------------------------------------------------------------------
@@ -3660,12 +5190,13 @@ def favicon():
 
 
 @app.get("/manifest.webmanifest")
-def manifest():
+def manifest(request: Request):
     """Lets Chrome / Edge / Safari install the staff system as a desktop or home-screen app."""
+    name = request.state.tenant.name if request.state.tenant else "Salon"
     return JSONResponse({
-        "name": "The Tanning Co. Staff",
-        "short_name": "Tanning Co",
-        "description": "Bed board and customer system for The Tanning Co. Coventry",
+        "name": f"{name} Staff",
+        "short_name": name[:12],
+        "description": f"Bed board and customer system for {name}",
         "id": "/",
         "start_url": "/",
         "scope": "/",
@@ -3686,15 +5217,18 @@ def customer_manifest(request: Request):
     version, which opens on "Check my minutes" and logs customers out by itself."""
     shop = request.query_params.get("shop") == "1"
     key = request.query_params.get("k", "")
-    start = "/customer?shop=1" if shop else "/customer"
-    if shop and key:
+    ten = request.state.tenant
+    name = ten.name if ten else "Salon"
+    salon_q = f"salon={ten.slug}" if ten else ""
+    start = "/customer?shop=1" + ("&" + salon_q if salon_q else "") if shop else "/customer" + ("?" + salon_q if salon_q else "")
+    if shop and key and ten:
         with db() as conn:
             if is_salon_device_key(conn, key):
                 start += "&k=" + key
     return JSONResponse({
-        "name": "The Tanning Co. – Customer login" if shop else "The Tanning Co. – My minutes",
-        "short_name": "Customer Login" if shop else "Tanning Co.",
-        "description": "Check your minutes, expiry dates and packages at The Tanning Co.",
+        "name": f"{name} – Customer login" if shop else f"{name} – My minutes",
+        "short_name": "Customer Login" if shop else name[:12],
+        "description": f"Check your minutes, expiry dates and packages at {name}",
         "id": start,
         "start_url": start,
         "scope": "/customer",
@@ -3723,8 +5257,8 @@ def site_url(request: Request) -> str:
 
 SHORTCUT_TARGETS = {
     # for=        (page,                 file name)
-    "staff":    ("/login",             "The Tanning Co Staff"),
-    "customer": ("/customer?shop=1",   "The Tanning Co Customer Login"),
+    "staff":    ("/login",             "Staff"),
+    "customer": ("/customer?shop=1",   "Customer Login"),
 }
 
 
@@ -3736,6 +5270,8 @@ def desktop_shortcut(kind: str, request: Request):
     if target not in SHORTCUT_TARGETS:
         raise HTTPException(404, "Unknown shortcut")
     page, title = SHORTCUT_TARGETS[target]
+    title = re.sub(r"[^A-Za-z0-9 ._-]", "", f"{TEN.name} {title}").strip()
+    page += ("&" if "?" in page else "?") + "salon=" + TEN.slug
     if target == "customer":
         with db() as conn:
             page += "&k=" + salon_device_key(conn)
@@ -3760,8 +5296,9 @@ def shortcut_link(request: Request):
     base = site_url(request)
     with db() as conn:
         key = salon_device_key(conn)
-    return {"url": base + "/login", "customer_url": base + "/customer",
-            "customer_salon_url": base + "/customer?shop=1&k=" + key}
+    s = TEN.slug
+    return {"url": base + "/login?salon=" + s, "customer_url": base + "/customer?salon=" + s,
+            "customer_salon_url": base + "/customer?shop=1&salon=" + s + "&k=" + key}
 
 
 @app.get("/healthz")
@@ -3786,7 +5323,350 @@ def serve_customer():
     return FileResponse(os.path.join(FRONTEND_DIR, "customer.html"))
 
 
+
+# ===========================================================================
+# PLATFORM OWNER: add salon businesses and choose which features each one has
+# ===========================================================================
+PLATFORM_COOKIE = "ttc_platform"
+platform_limiter = RateLimiter(max_failures=5, window_seconds=900, lockout_seconds=1800)
+_platform_tickets = {}
+
+
+def platform_first_admin():
+    with tenancy.platform_db() as conn:
+        if conn.execute("SELECT COUNT(*) FROM platform_admins").fetchone()[0]:
+            return
+        u = os.environ.get("PLATFORM_ADMIN_USERNAME", "").strip().lower()
+        p = os.environ.get("PLATFORM_ADMIN_PASSWORD", "")
+        if u and len(p) >= 12:
+            conn.execute("INSERT INTO platform_admins (username, password_hash) VALUES (?, ?)", (u, hash_secret(p)))
+            print(f"Created platform owner account '{u}'.")
+
+
+def platform_user(request: Request):
+    token = request.cookies.get(PLATFORM_COOKIE)
+    if not token:
+        return None
+    with tenancy.platform_db() as conn:
+        row = conn.execute("""SELECT a.id, a.username, a.totp_secret, s.expires_at FROM platform_sessions s
+                              JOIN platform_admins a ON a.id = s.admin_id WHERE s.token_hash = ?""",
+                           (token_hash(token),)).fetchone()
+    if not row or row["expires_at"] < now_str():
+        return None
+    return dict(row)
+
+
+def need_platform(request: Request):
+    u = platform_user(request)
+    if not u:
+        raise HTTPException(401, "Please sign in")
+    return u
+
+
+class PlatformLogin(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/platform/status")
+def platform_status(request: Request):
+    with tenancy.platform_db() as conn:
+        has = conn.execute("SELECT COUNT(*) FROM platform_admins").fetchone()[0] > 0
+    u = platform_user(request)
+    return {"signed_in": bool(u), "setup_needed": not has, "username": u["username"] if u else None,
+            "has_2fa": bool(u and u["totp_secret"])}
+
+
+@app.post("/api/platform/login")
+def platform_login(data: PlatformLogin, request: Request):
+    ip = client_ip(request)
+    key = f"platform|{ip}"
+    wait = platform_limiter.is_locked(key)
+    if wait:
+        raise HTTPException(429, f"Too many attempts. Try again in {max(1, wait // 60)} minute(s).")
+    with tenancy.platform_db() as conn:
+        a = conn.execute("SELECT * FROM platform_admins WHERE username = ?", (data.username.strip().lower(),)).fetchone()
+    if not a or not verify_secret(data.password, a["password_hash"]):
+        if not a:
+            verify_secret(data.password, hash_secret("timing-equaliser"))
+        platform_limiter.fail(key)
+        tenancy.log(data.username.strip().lower()[:40], "login_failed", "", ip)
+        raise HTTPException(401, "Wrong username or password")
+    if a["totp_secret"]:
+        ticket = new_token()
+        _platform_tickets[token_hash(ticket)] = (a["id"], time.time() + 300)
+        return {"needs_code": True, "ticket": ticket}
+    return platform_session(request, a)
+
+
+@app.post("/api/platform/2fa-login")
+def platform_login_code(data: TwoFactorLogin, request: Request):
+    th = token_hash(data.ticket or "")
+    item = _platform_tickets.get(th)
+    if not item or item[1] < time.time():
+        raise HTTPException(401, "That took too long - please sign in again")
+    key = f"platform2fa|{item[0]}"
+    if platform_limiter.is_locked(key):
+        raise HTTPException(429, "Too many wrong codes. Try again later.")
+    with tenancy.platform_db() as conn:
+        a = conn.execute("SELECT * FROM platform_admins WHERE id = ?", (item[0],)).fetchone()
+    if not a or not security.verify_totp(a["totp_secret"], data.code):
+        platform_limiter.fail(key)
+        raise HTTPException(401, "That code isn't right")
+    _platform_tickets.pop(th, None)
+    return platform_session(request, a)
+
+
+def platform_session(request, a):
+    token = new_token()
+    expires = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+    with tenancy.platform_db() as conn:
+        conn.execute("INSERT INTO platform_sessions (token_hash, admin_id, expires_at) VALUES (?, ?, ?)",
+                     (token_hash(token), a["id"], expires))
+        conn.execute("UPDATE platform_admins SET last_login_at = ? WHERE id = ?", (now_str(), a["id"]))
+        conn.execute("DELETE FROM platform_sessions WHERE expires_at < ?", (now_str(),))
+    tenancy.log(a["username"], "login", "", client_ip(request))
+    resp = JSONResponse({"ok": True})
+    set_cookie(request, resp, PLATFORM_COOKIE, token, 8 * 3600)
+    return resp
+
+
+@app.post("/api/platform/logout")
+def platform_logout(request: Request):
+    token = request.cookies.get(PLATFORM_COOKIE)
+    if token:
+        with tenancy.platform_db() as conn:
+            conn.execute("DELETE FROM platform_sessions WHERE token_hash = ?", (token_hash(token),))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(PLATFORM_COOKIE, path="/")
+    return resp
+
+
+@app.post("/api/platform/2fa/start")
+def platform_2fa_start(request: Request):
+    u = need_platform(request)
+    secret = security.new_totp_secret()
+    _platform_tickets["setup|" + str(u["id"])] = (secret, time.time() + 900)
+    return {"secret": " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)),
+            "qr": security.qr_svg_data_uri(security.totp_uri(secret, u["username"], "Salon system owner"))}
+
+
+@app.post("/api/platform/2fa/confirm")
+def platform_2fa_confirm(data: TwoFactorCode, request: Request):
+    u = need_platform(request)
+    item = _platform_tickets.get("setup|" + str(u["id"]))
+    if not item or item[1] < time.time():
+        raise HTTPException(400, "Start the set-up again")
+    if not security.verify_totp(item[0], data.code):
+        raise HTTPException(400, "That code isn't right")
+    with tenancy.platform_db() as conn:
+        conn.execute("UPDATE platform_admins SET totp_secret = ? WHERE id = ?", (item[0], u["id"]))
+    _platform_tickets.pop("setup|" + str(u["id"]), None)
+    tenancy.log(u["username"], "2fa_enabled", "", client_ip(request))
+    return {"message": "2-step sign-in is on for the owner account"}
+
+
+@app.get("/api/platform/features")
+def platform_features(request: Request):
+    need_platform(request)
+    return {"groups": tenancy.FEATURE_GROUPS,
+            "features": [{"key": k, "group": v[0], "label": v[1], "description": v[2], "default": v[3]}
+                         for k, v in tenancy.FEATURES.items()]}
+
+
+def business_stats(t):
+    out = {"customers": None, "staff": None, "last_activity": None, "size_kb": None, "error": None}
+    try:
+        out["size_kb"] = round(os.path.getsize(t.db_path) / 1024) if os.path.exists(t.db_path) else 0
+        tok = tenancy.use(t)
+        try:
+            with db() as conn:
+                out["customers"] = conn.execute("SELECT COUNT(*) FROM customers WHERE anonymised_at IS NULL").fetchone()[0]
+                out["staff"] = conn.execute("SELECT COUNT(*) FROM staff_users WHERE active = 1").fetchone()[0]
+                out["last_activity"] = conn.execute("SELECT MAX(at) FROM audit_log").fetchone()[0]
+                out["salons"] = [r["name"] for r in conn.execute("SELECT name FROM shops WHERE active = 1 ORDER BY sort, id")]
+        finally:
+            tenancy.reset(tok)
+    except Exception as e:
+        out["error"] = str(e)[:200]
+    return out
+
+
+@app.get("/api/platform/businesses")
+def platform_businesses(request: Request):
+    need_platform(request)
+    rows = tenancy.business_rows()
+    base = site_url(request)
+    out = []
+    for r in rows:
+        t = tenancy.get(r["slug"])
+        d = {k: r[k] for k in ("slug", "name", "active", "plan", "domain", "contact_name", "contact_email", "contact_phone",
+                                "notes", "created_at")}
+        d["features"] = sorted(t.features) if t else []
+        d["ready"] = bool(t and t.ready)
+        d["staff_link"] = f"{base}/login?salon={r['slug']}"
+        d["customer_link"] = f"{base}/customer?salon={r['slug']}"
+        d.update(business_stats(t) if t else {})
+        out.append(d)
+    return out
+
+
+class BusinessCreate(BaseModel):
+    name: str
+    slug: str = ""
+    salons: List[str] = []
+    manager_username: str
+    manager_password: str
+    manager_name: str = ""
+    features: List[str] = []
+    plan: str = ""
+    contact_name: str = ""
+    contact_email: str = ""
+    contact_phone: str = ""
+    notes: str = ""
+
+
+@app.post("/api/platform/businesses")
+def platform_create_business(data: BusinessCreate, request: Request):
+    u = need_platform(request)
+    name = re.sub(r"\s+", " ", data.name).strip()
+    if not 2 <= len(name) <= 80:
+        raise HTTPException(400, "Enter the salon business's name")
+    slug = tenancy.clean_slug(data.slug or name)
+    if not tenancy.SLUG_RE.match(slug):
+        raise HTTPException(400, "The salon code must be 3-40 letters, numbers or dashes")
+    if slug in ("platform", "api", "static", "login", "customer", "admin") or tenancy.get(slug):
+        raise HTTPException(400, f"The salon code '{slug}' is already used - choose another")
+    salons = [re.sub(r"\s+", " ", s).strip()[:40] for s in data.salons if s.strip()][:20] or [name[:40]]
+    if len(set(s.lower() for s in salons)) != len(salons):
+        raise HTTPException(400, "Two salons have the same name")
+    user = data.manager_username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9._-]{3,40}", user):
+        raise HTTPException(400, "Manager username: 3-40 letters, numbers, dots or dashes")
+    check_password(data.manager_password)
+    if data.contact_email and not valid_email(data.contact_email.strip()):
+        raise HTTPException(400, "Contact email doesn't look right")
+    db_path = tenancy.new_business_db_path(slug)
+    if os.path.exists(db_path):
+        raise HTTPException(400, "A database for that salon code already exists on the server - choose another code")
+    feats = [f for f in data.features if f in tenancy.FEATURES]
+    t = tenancy.save_business(slug=slug, name=name, db_path=db_path, features=feats, plan=data.plan.strip()[:40],
+                              contact_name=data.contact_name.strip()[:80], contact_email=data.contact_email.strip()[:120],
+                              contact_phone=data.contact_phone.strip()[:40], notes=data.notes.strip()[:1000])
+    tok = tenancy.use(t)
+    try:
+        init_db(first_admin=(user, data.manager_password, data.manager_name.strip()[:60] or user), salons=salons)
+    finally:
+        tenancy.reset(tok)
+    tenancy.log(u["username"], "business_created", f"{slug} ({name}), features: {', '.join(feats)}", client_ip(request))
+    base = site_url(request)
+    return {"message": f"{name} is ready", "slug": slug,
+            "staff_link": f"{base}/login?salon={slug}", "customer_link": f"{base}/customer?salon={slug}"}
+
+
+class BusinessUpdate(BaseModel):
+    name: Optional[str] = None
+    active: Optional[bool] = None
+    features: Optional[List[str]] = None
+    plan: Optional[str] = None
+    domain: Optional[str] = None
+    contact_name: Optional[str] = None
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@app.put("/api/platform/businesses/{slug}")
+def platform_update_business(slug: str, data: BusinessUpdate, request: Request):
+    u = need_platform(request)
+    t = tenancy.get(slug)
+    if not t:
+        raise HTTPException(404, "No business with that code")
+    fields = data.model_dump() if hasattr(data, "model_dump") else data.dict()
+    if fields.get("name") is not None:
+        fields["name"] = re.sub(r"\s+", " ", fields["name"]).strip()
+        if not 2 <= len(fields["name"]) <= 80:
+            raise HTTPException(400, "Enter the business name")
+    if fields.get("domain"):
+        d = fields["domain"].strip().lower()
+        if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", d):
+            raise HTTPException(400, "Web address should look like staff.mysalon.co.uk")
+        other = tenancy.by_domain(d)
+        if other and other.slug != slug:
+            raise HTTPException(400, "Another business already uses that web address")
+        fields["domain"] = d
+    before = sorted(t.features)
+    t = tenancy.update_business(slug, **fields)
+    changes = []
+    if data.features is not None and sorted(t.features) != before:
+        on = sorted(set(t.features) - set(before))
+        off = sorted(set(before) - set(t.features))
+        changes.append(("on: " + ", ".join(on) if on else "") + ("; off: " + ", ".join(off) if off else ""))
+    if data.active is not None:
+        changes.append("active" if data.active else "paused")
+    tenancy.log(u["username"], "business_updated", f"{slug}: " + ("; ".join(c for c in changes if c) or "details"),
+                client_ip(request))
+    return {"message": f"{t.name} saved"}
+
+
+class ManagerReset(BaseModel):
+    username: str
+    password: str
+    display_name: str = ""
+
+
+@app.post("/api/platform/businesses/{slug}/manager")
+def platform_manager_reset(slug: str, data: ManagerReset, request: Request):
+    """Support: set a business's manager password (or add a manager) when they're locked out."""
+    u = need_platform(request)
+    t = tenancy.get(slug)
+    if not t:
+        raise HTTPException(404, "No business with that code")
+    user = data.username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9._-]{3,40}", user):
+        raise HTTPException(400, "Username: 3-40 letters, numbers, dots or dashes")
+    check_password(data.password)
+    tok = tenancy.use(t)
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT id FROM staff_users WHERE username = ?", (user,)).fetchone()
+            if row:
+                conn.execute("""UPDATE staff_users SET password_hash = ?, role = 'admin', active = 1,
+                                       totp_secret = NULL, totp_pending = NULL, totp_recovery = NULL WHERE id = ?""",
+                             (hash_secret(data.password), row["id"]))
+                conn.execute("DELETE FROM staff_sessions WHERE user_id = ?", (row["id"],))
+                what = "password reset"
+            else:
+                conn.execute("INSERT INTO staff_users (username, display_name, password_hash, role) VALUES (?, ?, ?, 'admin')",
+                             (user, data.display_name.strip()[:60] or user, hash_secret(data.password)))
+                what = "manager added"
+            conn.execute("INSERT INTO audit_log (username, action, detail, ip) VALUES (?, 'platform_support', ?, ?)",
+                         ("(system provider)", f"{user}: {what}", client_ip(request)))
+    finally:
+        tenancy.reset(tok)
+    tenancy.log(u["username"], "manager_" + what.replace(" ", "_"), f"{slug}: {user}", client_ip(request))
+    return {"message": f"{t.name}: {user} - {what}. Ask them to change the password when they sign in."}
+
+
+@app.get("/api/platform/log")
+def platform_log(request: Request):
+    need_platform(request)
+    with tenancy.platform_db() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM platform_log ORDER BY id DESC LIMIT 300").fetchall()]
+
+
+@app.get("/platform")
+def serve_platform():
+    return FileResponse(os.path.join(FRONTEND_DIR, "platform.html"))
+
+
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+prepare_all()
+platform_first_admin()
+if os.environ.get("DISABLE_MAINTENANCE") != "1":
+    threading.Thread(target=maintenance_loop, daemon=True, name="maintenance").start()
 
 
 if __name__ == "__main__":

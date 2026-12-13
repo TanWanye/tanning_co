@@ -1,6 +1,40 @@
-# The Tanning Co. Coventry — Salon Management System
+# Salon Management System
 
-Staff bed board, customer accounts, minutes, reports and campaigns for the Wyken and Earlsdon salons.
+Staff bed board, customer accounts, minutes, reports and campaigns for tanning salons. It started as the system for
+The Tanning Co. (Wyken and Earlsdon) and is now **one shared system that can be sold to many salon businesses**.
+
+## One system, many salon businesses
+
+* Each salon business has **its own database file**, so one business can never see another's customers.
+* You (the platform owner) sign in at **`/platform`** to add a business, choose its features and pause it if needed.
+* Each business gets its own links: staff sign in at `/login?salon=CODE`, customers use `/customer?salon=CODE`.
+  The browser remembers the salon after the first visit. A business can also have its own web address (Details → Own web address).
+* The Tanning Co. is the first business (code `tanning-co`). Old links without a salon code still open it.
+* New businesses are created in `tenants/CODE/salon.db` next to the main database; the list of businesses is in `platform.db`.
+
+### Setting up the owner login
+In Render → Environment add `PLATFORM_ADMIN_USERNAME` and `PLATFORM_ADMIN_PASSWORD` (12+ characters), redeploy, then sign in
+at `/platform` and turn on 2-step sign-in for the owner account.
+
+### Feature switches (tick boxes per business on `/platform`)
+
+| Group | Feature | What it does |
+|---|---|---|
+| Compliance | Consultation & consent record | Before the first session (and every 12 months) staff record skin type, medication, health questions and the customer's confirmation. Someone with a health flag can't be passed. |
+| Compliance | Refusals log | Every refusal is logged (no ID, under 18, skin type 1, health). Refusing a session for no ID logs it automatically. Excel download for council checks. |
+| Compliance | Block skin type 1 | Sessions can't start for skin type 1 (logged as a refusal). |
+| Compliance | 60 sessions a year warning | At 60 sessions in 12 months staff must advise the customer; their choice is recorded. |
+| Compliance | Bed hours & tube register | Hours per bed from sessions, tube changes recorded, warning when tubes are due. |
+| Compliance | Record keeping & data clean-up | Lists customers inactive for 3+ years (no minutes left) so a manager can remove their personal details; anonymous records are kept. |
+| Security | Password-protected backups | Backup Excel files are locked with the manager's backup password. Unlocked backups are never emailed. |
+| Security | 2-step sign-in | Authenticator app codes + recovery codes. A business can make it compulsory for managers. |
+| Sales | Online bed booking | Customers book from "Check my minutes"; staff see today's bookings on the bed board; Arrived puts them on the waiting list. |
+| Sales | Gift vouchers | Sell, print and redeem vouchers (counted as takings once, when sold). |
+| Sales | Unused minutes report | Minutes paid for but not used, their value, what expires soon. |
+| Sales | Online card payments (Stripe) | Customers buy courses online with the salon's own Stripe account; minutes are added automatically. |
+| Extras | Email & SMS campaigns, Wages | Existing features, now switchable so they can be left out of cheaper plans. |
+
+The owner page has quick-pick plans (Basic / Standard / Pro) – change them in `static/js/platform.js`.
 
 | Page | Who | What |
 |---|---|---|
@@ -53,6 +87,9 @@ Back up regularly with **More → Export customers (Excel)**. Render disks also 
 | `TWILIO_AUTH_TOKEN` | Twilio token. If set, it's used instead of the one saved in Settings. |
 | `STAFF_SESSION_HOURS` | How long staff stay signed in (default 12). |
 | `SEED_DEMO_DATA=1` | Adds two demo customers to an empty database (testing only). |
+| `PLATFORM_ADMIN_USERNAME` / `PLATFORM_ADMIN_PASSWORD` | Your owner login for `/platform` (only used when no owner account exists). |
+| `SALON_FALLBACK=0` | Stop old links without a salon code opening The Tanning Co. |
+| `DEFAULT_SALON_CODE`, `DEFAULT_SALON_NAME` | Code and name of the first business (default `tanning-co`, "The Tanning Co."). |
 
 ## Customer sign-up
 

@@ -372,3 +372,26 @@ table.data th { color: var(--muted); font-weight: 600; font-size: .78rem; text-t
 .link-btn[disabled] { opacity: .3; cursor: default; }
 
 [hidden] { display: none !important; }
+
+/* ---- optional features (extras.js) ---- */
+.form-actions.start { justify-content: flex-start; }
+.center { text-align: center; }
+.warn-text { color: var(--busy); }
+.x-boxes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.x-box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 4px 12px 10px; }
+.x-box .section-label { margin-top: 8px; }
+.x-qr { display: flex; justify-content: center; margin: 6px 0 10px; }
+.x-qr img { width: 200px; height: 200px; background: #fff; border-radius: 12px; padding: 6px; }
+.x-key { font-family: ui-monospace, Menlo, Consolas, monospace; letter-spacing: .04em; word-break: break-all; }
+.x-codes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px; }
+.x-codes code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px; text-align: center;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 1.05rem; letter-spacing: .06em; }
+.x-slots { display: flex; flex-wrap: wrap; gap: 6px; max-height: 190px; overflow-y: auto; margin-bottom: 6px; }
+.x-hours { display: grid; grid-template-columns: 50px 1fr 1fr; gap: 6px 10px; align-items: center; max-width: 380px; }
+.x-big-code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 1.8rem; font-weight: 800; letter-spacing: .08em;
+  text-align: center; color: var(--gold); margin: 6px 0; }
+.steps { padding-left: 20px; }
+.steps li { margin-bottom: 4px; }
+@media (max-width: 700px) { .x-codes { grid-template-columns: 1fr; } }
+/* the More menu grew with the new features: keep it on screen and let it scroll */
+.menu-list { max-height: calc(100vh - 80px); overflow-y: auto; }

@@ -1,4 +1,4 @@
-/* The Tanning Co. Coventry - staff bed board */
+/* Salon staff system - bed board */
 (function () {
   'use strict';
 
@@ -100,16 +100,37 @@
     });
   }
 
-  // Start a session; if it's the customer's first, ask for the ID check and try again
+  function has(feature) { return !!(state.features && state.features.indexOf(feature) >= 0); }
+  function stopped(msg) { var s = new Error(msg); s.cancelled = true; return s; }
+
+  // Start a session. The server may ask for checks first (photo ID on a first visit, a consultation,
+  // the 60-sessions-a-year advice); each is answered here and the start is tried again.
   async function startWithIdCheck(path, body) {
-    try {
-      return await api(path, { body: body });
-    } catch (e) {
-      if (e.code !== 'id_check_needed') throw e;
-      var type = await askIdCheck(e.info);
-      if (!type) { var stop = new Error('Session not started – photo ID is needed first'); stop.cancelled = true; throw stop; }
-      return await api(path, { body: Object.assign({}, body, { id_type: type }) });
+    var extra = {};
+    for (var tries = 0; tries < 6; tries++) {
+      try {
+        return await api(path, { body: Object.assign({}, body, extra) });
+      } catch (e) {
+        if (e.code === 'id_check_needed') {
+          var type = await askIdCheck(e.info);
+          if (!type) {
+            if (has('refusals')) api('/api/refusals', { body: { reason: 'No photo ID', customer_id: e.info.customer_id, detail: 'Session not started - no ID shown' } }).catch(function () {});
+            throw stopped('Session not started – photo ID is needed first');
+          }
+          extra.id_type = type;
+        } else if (e.code === 'consultation_needed' && window.TTCX) {
+          var passed = await window.TTCX.consultation(e.info);
+          if (!passed) throw stopped('Session not started – the consultation must be completed and passed first');
+        } else if (e.code === 'session_limit' && window.TTCX) {
+          var go = await window.TTCX.sessionLimit(e.info);
+          if (!go) throw stopped('Session not started');
+          extra.limit_ok = true;
+        } else {
+          throw e;
+        }
+      }
     }
+    throw new Error('Could not start the session – please try again');
   }
 
   function toast(msg, isError) {
@@ -174,6 +195,16 @@
     cfg.shops.forEach(function (s) { SITES[s.name] = s; SHOP_NAMES.push(s.name); });
     RULES = cfg.rules;
     state.autoApprove = !!cfg.auto_approve_signups;
+    state.features = cfg.features || [];
+    state.business = cfg.business || '';
+    if (cfg.business) {
+      var b = document.querySelector('.topbar .brand div');
+      if (b) b.innerHTML = esc(cfg.business) + '<small>Staff</small>';
+      document.title = 'Bed board | ' + cfg.business;
+    }
+    document.querySelectorAll('[data-feature]').forEach(function (el) {
+      el.classList.toggle('hidden', el.dataset.feature.split(' ').every(function (f) { return !has(f); }));
+    });
     if (state.site !== 'all' && SHOP_NAMES.indexOf(state.site) < 0) { state.site = 'all'; saveSite('all'); }
     $('siteSwitch').innerHTML = (SHOP_NAMES.length > 1 ? SHOP_NAMES : []).map(function (n) {
       return '<button data-action="site" data-site="' + esc(n) + '">' + esc(n) + '</button>';
@@ -494,6 +525,7 @@
       '<h2>' + esc(p.name) + '</h2><div class="muted">#' + esc(p.customer_number || p.id) + ' · ' + esc(p.phone) +
       (p.email ? ' · ' + esc(p.email) : '') + (p.postcode ? ' · ' + esc(p.postcode) : '') + (p.shop ? ' · ' + esc(p.shop) : '') + '</div></div></div>' +
       alerts + '<div class="tags">' + tags.join('') + '</div>' +
+      (window.TTCX && window.TTCX.profileExtra ? window.TTCX.profileExtra(p) : '') +
       '<div class="stats">' +
         ((p.remaining_minutes || 0) < 0
           ? '<div class="stat owed"><div class="k">Minutes left</div><div class="v">' + p.remaining_minutes + '</div>' +
@@ -512,6 +544,7 @@
         '<button class="btn btn-ghost" data-action="edit-customer">Edit</button>' +
         (p.id_checked_at ? '' : '<button class="btn btn-ghost id-btn" data-action="id-check">ID check in store</button>') +
         '<button class="btn btn-ghost" data-action="set-pin">' + (p.has_pin ? 'Reset PIN' : 'Set PIN') + '</button>' +
+        (window.TTCX && window.TTCX.profileButtons ? window.TTCX.profileButtons(p) : '') +
         (isAdmin() ? '<button class="btn btn-danger" data-action="delete-customer">Delete</button>' : '') +
       '</div>' +
       '<div class="cols"><div><h4>Purchases</h4><div class="history">' + hist + '</div></div>' +
@@ -590,12 +623,17 @@
         (r.email_ready ? '' : '<div class="alert warn mt">Emails can\'t be sent until the email account is set up in More → Email &amp; SMS settings.</div>') +
         (r.last_email ? '<div class="small mt ' + (r.last_email_ok ? 'ok-text' : 'error-text') + '">Last email: ' + esc(r.last_email) + '</div>' : '') +
         '<div class="error-text" data-error></div></form>' +
+        (r.encryption_on ? '<form data-form="backup-password" class="backup-email mt"><div class="section-label">Backup password</div>' +
+          '<p class="muted small mb">Backups are locked with this password – Excel asks for it when a backup is opened. ' +
+          (r.password_set ? 'A password is set. Enter a new one to change it (only new backups use it).' : '<b>No password set yet – backups aren\'t locked and won\'t be emailed until you set one.</b>') + '</p>' +
+          '<div class="row-inline"><input type="password" name="password" minlength="10" autocomplete="new-password" placeholder="10+ characters – keep it somewhere safe" required>' +
+          '<button class="btn btn-ghost" type="submit">Save password</button></div><div class="error-text" data-error></div></form>' : '') +
         '<div class="form-actions mb"><button class="btn" data-action="backup-now">Back up now</button></div>' +
         (r.backups.length ? '<table class="data"><thead><tr><th>Backup</th><th>Made</th><th>Size</th><th></th></tr></thead><tbody>' +
           r.backups.map(function (b) {
             return '<tr><td>' + (b.name.indexOf('_manual') > 0 ? 'Manual' : 'Weekly') + '</td>' +
               '<td>' + new Date(b.created * 1000).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }) + '</td>' +
-              '<td class="muted">' + Math.max(1, Math.round(b.size / 1024)) + ' KB</td>' +
+              '<td class="muted">' + Math.max(1, Math.round(b.size / 1024)) + ' KB' + (b.locked ? ' · <span class="tag ok">Locked</span>' : (r.encryption_on ? ' · <span class="tag warn">Not locked</span>' : '')) + '</td>' +
               '<td><a class="btn btn-sm btn-ghost" href="/api/backups/' + encodeURIComponent(b.name) + '" download>Download</a></td></tr>';
           }).join('') + '</tbody></table>' : '<div class="empty">No backups yet.</div>'),
         { wide: true, noFocus: true });
@@ -765,10 +803,11 @@
       var list = await api('/api/staff');
       closeAllModals();
       openModal('Staff accounts',
-        '<div class="scroll"><table class="data"><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Last sign-in</th><th></th></tr></thead><tbody>' +
+        '<div class="scroll"><table class="data"><thead><tr><th>Name</th><th>Username</th><th>Role</th>' + (has('manager_2fa') ? '<th>2-step</th>' : '') + '<th>Last sign-in</th><th></th></tr></thead><tbody>' +
         list.map(function (s) {
           var self = state.me && s.username === state.me.username;
           return '<tr><td>' + esc(s.display_name) + (s.active ? '' : ' <span class="tag bad">Off</span>') + '</td><td>' + esc(s.username) + '</td><td>' + esc(s.role === 'admin' ? 'Manager' : 'Staff') + '</td>' +
+            (has('manager_2fa') ? '<td>' + (s.has_2fa ? '<span class="tag ok">On</span>' + (self ? '' : ' <button class="btn btn-sm btn-ghost" data-action="twofa-reset" data-id="' + s.id + '" data-name="' + esc(s.display_name) + '">Reset</button>') : '<span class="tag">Off</span>') + '</td>' : '') +
             '<td class="muted">' + (s.last_login_at ? fmtDateTime(s.last_login_at) : 'Never') + '</td><td class="nowrap">' +
             '<button class="btn btn-sm btn-ghost" data-action="staff-reset" data-id="' + s.id + '" data-name="' + esc(s.display_name) + '">Reset password</button> ' +
             (self ? '' : '<button class="btn btn-sm ' + (s.active ? 'btn-danger' : 'btn-ghost') + '" data-action="staff-toggle" data-id="' + s.id + '" data-active="' + (s.active ? '0' : '1') + '">' + (s.active ? 'Switch off' : 'Switch on') + '</button>') +
@@ -1737,6 +1776,10 @@
       toast(minutes + (minutes === 1 ? ' minute' : ' minutes') + ' started' + (res.minus_note || ''));
       loadRooms(true);
     },
+    'backup-password': async function (f) {
+      var r = await api('/api/backups/password', { body: { password: f.password.value } });
+      toast(r.message); openBackups();
+    },
     'backup-email': async function (f) {
       await api('/api/backups/settings', { body: { email_to: f.email_to.value.trim() } });
       toast(f.email_to.value.trim() ? 'Weekly backups will be emailed to ' + f.email_to.value.trim() : 'Backup emails turned off');
@@ -1991,6 +2034,16 @@
     }
   });
 
+  // ------------------------------------------------------------------ for the optional features (extras.js)
+  window.TTC = {
+    api: api, openModal: openModal, closeModal: closeModal, closeAllModals: closeAllModals, topModal: topModal,
+    toast: toast, fail: fail, esc: esc, confirmBox: confirmBox, state: state, actions: actions, forms: forms,
+    money: money, ukDate: ukDate, fmtDate: fmtDate, fmtDateTime: fmtDateTime, isoDate: isoDate, isAdmin: isAdmin,
+    has: has, shops: function () { return SHOP_NAMES; }, rules: function () { return RULES; }, skin: SKIN,
+    loadRooms: loadRooms, loadWaitlist: loadWaitlist, openCustomer: openCustomer, customerResult: customerResult,
+    shortBed: shortBed, shopForNew: shopForNew, startWithChecks: startWithIdCheck
+  };
+
   // ------------------------------------------------------------------ start
   async function init() {
     try {
@@ -2001,6 +2054,7 @@
     $('userRole').textContent = isAdmin() ? 'Manager' : 'Staff';
     document.querySelectorAll('.admin-only').forEach(function (el) { el.classList.toggle('hidden', !isAdmin()); });
     try { await loadConfig(); } catch (e) { /* keep defaults */ }
+    document.dispatchEvent(new CustomEvent('ttc:ready', { detail: state.me }));
     renderBoard();
     showOfflineReminder();
     try { state.products = await api('/api/products'); } catch (e) { /* ignore */ }

@@ -92,3 +92,60 @@ class RateLimiter:
         with self._lock:
             self._failures.pop(key, None)
             self._locked.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# 2-step sign-in: time-based codes (RFC 6238), as used by Google Authenticator,
+# Microsoft Authenticator, Authy etc. Standard library only.
+# ---------------------------------------------------------------------------
+import base64 as _b64
+import struct as _struct
+import urllib.parse as _urlparse
+
+
+def new_totp_secret() -> str:
+    return _b64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_at(secret: str, counter: int, digits: int = 6) -> str:
+    key = _b64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    mac = hmac.new(key, _struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    code = (_struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def totp_now(secret: str, at: float = None) -> str:
+    return _totp_at(secret, int((at or time.time()) // 30))
+
+
+def verify_totp(secret: str, code: str, window: int = 1, at: float = None) -> bool:
+    """Accepts the current code and the ones either side (phones can be a few seconds out)."""
+    code = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if not secret or len(code) != 6:
+        return False
+    step = int((at or time.time()) // 30)
+    return any(hmac.compare_digest(_totp_at(secret, step + d), code) for d in range(-window, window + 1))
+
+
+def totp_uri(secret: str, account: str, issuer: str) -> str:
+    label = _urlparse.quote(f"{issuer}:{account}")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={_urlparse.quote(issuer)}&digits=6&period=30"
+
+
+def qr_svg_data_uri(text: str) -> str:
+    """A QR code as an inline SVG image (works with the page's strict security policy)."""
+    try:
+        import qrcode
+        import qrcode.image.svg
+    except ImportError:
+        return ""
+    img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=10, border=2)
+    svg = img.to_string()
+    if isinstance(svg, str):
+        svg = svg.encode("utf-8")
+    return "data:image/svg+xml;base64," + _b64.b64encode(svg).decode("ascii")
+
+
+def new_recovery_codes(n: int = 8):
+    return ["-".join(secrets.token_hex(2) for _ in range(2)) for _ in range(n)]

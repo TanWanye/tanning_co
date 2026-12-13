@@ -14,6 +14,12 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
+      # The platform owner (you) - signs in at /platform to add salon businesses and tick their features.
+      # Use a long password (12+ characters). Only used when no owner account exists yet.
+      - key: PLATFORM_ADMIN_USERNAME
+        sync: false
+      - key: PLATFORM_ADMIN_PASSWORD
+        sync: false
     # Once the service is on a paid instance type, uncomment these so data survives deploys
     # (and add DATABASE_PATH=/var/data/glowboard.db under envVars):
     # disk:
