@@ -42,6 +42,16 @@ The owner page has quick-pick plans (Basic / Standard / Pro) – change them in 
 | `/login` | Staff | Sign in |
 | `/customer` | Customers | Sign up, or check minutes with mobile number + PIN |
 
+
+### Electricity cost (in the Unused minutes report)
+Managers can enter, for each salon, the **unit rate it's paying now** (pence per kWh, from the latest
+bill or contract) and the **average power of its beds** (kW, from the beds' rating plates). The report then shows:
+* what a minute of tanning costs in electricity at each salon, next to what a minute sells for,
+* the electricity needed to provide the unused minutes, and their value after electricity,
+* bed electricity over the last 30 days, worked out from session times.
+If only one salon has a rate, the others are estimated from it and the total is marked "~".
+It's bed electricity only – not lighting, heating or the standing charge. Changes are recorded in the activity log.
+
 ## Security
 
 * **Staff must sign in.** Each person has their own account. Every API route is closed unless

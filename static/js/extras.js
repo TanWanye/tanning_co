@@ -600,6 +600,8 @@
         'all profit until it\'s used or expires. ' + (r.price_per_minute ? 'Value is estimated at what a minute has sold for over the last year (' + money(r.price_per_minute) + ' a minute).' : 'The value shows once there are paid sales from the last year to work it out from.') + '</p>' +
         '<div class="stats"><div class="stat"><div class="k">Unused minutes</div><div class="v gold">' + r.minutes.toLocaleString('en-GB') + '</div><div class="muted small">' + r.customers + ' customers</div></div>' +
         '<div class="stat"><div class="k">Worth about</div><div class="v">' + (r.price_per_minute ? money(r.value) : '—') + '</div></div>' +
+        '<div class="stat"><div class="k">Electricity to provide them</div><div class="v">' + (r.electricity.total != null ? (r.electricity.complete ? '' : '~') + money(r.electricity.total) : '—') + '</div>' +
+          (r.electricity.total != null && r.price_per_minute ? '<div class="muted small">' + money(r.value - r.electricity.total) + ' after electricity</div>' : '<div class="muted small">Add your unit rate below</div>') + '</div>' +
         '<div class="stat"><div class="k">Unlimited packages running</div><div class="v">' + r.active_packages + '</div></div>' +
         '<div class="stat"><div class="k">Owed (minus balances)</div><div class="v">' + r.owed_minutes + '</div><div class="muted small">' + r.owed_customers + ' customers</div></div></div>' +
         (r.vouchers ? '<p class="mb">Gift vouchers not yet used: <b>' + money(r.vouchers.value) + '</b> (' + r.vouchers.count + ')</p>' : '') +
@@ -607,13 +609,49 @@
           return '<tr><td>Next ' + x.days + ' days</td><td class="num"><b>' + x.minutes + '</b> min</td><td class="muted">' + x.customers + ' customers</td></tr>';
         }).join('') + '<tr><td>Expired in the last year</td><td class="num">' + r.expired_last_year + ' min</td><td></td></tr></tbody></table>' +
         '<div class="section-label">By salon</div><table class="data"><tbody>' + r.by_shop.map(function (s) {
-          return '<tr><td>' + esc(s.shop) + '</td><td class="num"><b>' + s.minutes + '</b> min</td><td class="num">' + money(s.minutes * r.price_per_minute) + '</td><td class="muted">' + s.customers + ' customers</td></tr>';
-        }).join('') + '</tbody></table>' +
+          return '<tr><td>' + esc(s.shop) + '</td><td class="num"><b>' + s.minutes + '</b> min</td><td class="num">' + money(s.minutes * r.price_per_minute) + '</td>' +
+            '<td class="num muted">' + (s.electricity != null ? money(s.electricity) + ' electricity' : '') + '</td><td class="muted">' + s.customers + ' customers</td></tr>';
+        }).join('') + '</tbody></table>' + electricitySection(r) +
         '<div class="section-label">Most minutes left</div><div class="scroll"><table class="data"><tbody>' + r.top.map(function (c) {
           return '<tr><td><button class="link-btn" data-action="open-customer" data-id="' + c.id + '">' + esc(c.name) + '</button></td><td>' + esc(c.shop || '') + '</td>' +
             '<td class="num"><b>' + c.minutes + '</b> min</td><td class="muted">next expiry ' + ukDate(c.next_expiry) + '</td></tr>';
         }).join('') + '</tbody></table></div>', { wide: true, noFocus: true });
     } catch (e) { fail(e); }
+  };
+
+  // Electricity: each salon's unit rate (what it's paying now) and its beds' average power
+  function pence(x) { return (Math.round(x * 10000) / 100).toLocaleString('en-GB', { maximumFractionDigits: 2 }) + 'p'; }
+  function electricitySection(r) {
+    var e = r.electricity;
+    return '<div class="section-label">Electricity</div>' +
+      '<p class="muted small mb">Enter the unit rate each salon is paying now (from the latest electricity bill or contract) and the average power of its beds. ' +
+      'The report then shows what a minute of tanning costs you in electricity and what the unused minutes will cost to provide.</p>' +
+      '<div class="scroll"><table class="data"><thead><tr><th>Salon</th><th class="num">Unit rate</th><th class="num">Bed power</th>' +
+      '<th class="num">Per tanning minute</th><th class="num">Beds, last 30 days</th><th></th></tr></thead><tbody>' +
+      e.salons.map(function (p) {
+        var margin = (p.cost_per_minute != null && r.price_per_minute) ? '<div class="muted small">sells for ' + pence(r.price_per_minute) + '</div>' : '';
+        return '<tr><td>' + esc(p.name) + '</td>' +
+          '<td class="num">' + (p.unit_rate_p != null ? '<b>' + p.unit_rate_p + 'p</b> per kWh' + (p.unit_rate_updated ? '<div class="muted small">since ' + ukDate(p.unit_rate_updated) + '</div>' : '') : '<span class="muted">Not set</span>') + '</td>' +
+          '<td class="num">' + (p.bed_kw != null ? p.bed_kw + ' kW' : '<span class="muted">Not set</span>') + '</td>' +
+          '<td class="num">' + (p.cost_per_minute != null ? '<b>' + pence(p.cost_per_minute) + '</b>' + margin : '—') + '</td>' +
+          '<td class="num">' + (p.cost_last_30_days != null ? money(p.cost_last_30_days) + '<div class="muted small">' + p.minutes_last_30_days.toLocaleString('en-GB') + ' min</div>' : '—') + '</td>' +
+          '<td><button class="btn btn-sm" data-action="x-electricity" data-id="' + p.id + '" data-name="' + esc(p.name) + '" data-rate="' + (p.unit_rate_p != null ? p.unit_rate_p : '') + '" data-kw="' + (p.bed_kw != null ? p.bed_kw : '') + '">' +
+          (p.unit_rate_p != null ? 'Change' : 'Add unit rate') + '</button></td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      '<p class="muted small">Bed electricity only, worked out from session times – not lighting, heating or the standing charge.</p>';
+  }
+  T.actions['x-electricity'] = function (el) {
+    T.openModal('Electricity – ' + el.dataset.name, '<form data-form="x-electricity" data-id="' + el.dataset.id + '">' +
+      '<div class="form-grid"><label class="field"><span>Unit rate you pay now (pence per kWh)</span><input type="number" name="rate" min="0" max="500" step="0.001" inputmode="decimal" value="' + esc(el.dataset.rate) + '" placeholder="e.g. 24.5" required></label>' +
+      '<label class="field"><span>Average bed power (kW)</span><input type="number" name="kw" min="0" max="60" step="0.1" inputmode="decimal" value="' + esc(el.dataset.kw) + '" placeholder="e.g. 9"></label></div>' +
+      '<p class="muted small">The unit rate is on your electricity bill or supply contract, in pence per kWh (not the standing charge). If you have day and night rates, use the day rate. ' +
+      'Bed power is on each bed\'s rating plate or in its manual – add them up and divide by the number of beds.</p>' +
+      '<div class="error-text" data-error></div><div class="form-actions"><button class="btn" type="submit">Save</button></div></form>', { noFocus: true });
+  };
+  T.forms['x-electricity'] = async function (f) {
+    var r = await api('/api/settings/electricity', { method: 'PUT', body: { shop_id: Number(f.dataset.id),
+      unit_rate_p: f.rate.value === '' ? null : Number(f.rate.value), bed_kw: f.kw.value === '' ? null : Number(f.kw.value) } });
+    toast(r.message); T.actions['minutes-report']();
   };
 
   // ===================================================================== Stripe

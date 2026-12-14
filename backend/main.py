@@ -4054,6 +4054,10 @@ def extra_tables(c):
     add_column(c, "sessions", "room_id", "INTEGER")
     add_column(c, "rooms", "tube_life_hours", "INTEGER")
     add_column(c, "shops", "open_times", "TEXT")
+    # Electricity, for the unused minutes report: the salon's unit rate and its beds' average power
+    add_column(c, "shops", "unit_rate_p", "REAL")        # pence per kWh the salon pays now
+    add_column(c, "shops", "unit_rate_updated", "TEXT")
+    add_column(c, "shops", "bed_kw", "REAL")             # average power of a bed at this salon, kW
     add_column(c, "products", "online", "INTEGER NOT NULL DEFAULT 1")
     c.execute("""CREATE TABLE IF NOT EXISTS refusals (
         id INTEGER PRIMARY KEY AUTOINCREMENT, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -4979,10 +4983,73 @@ def minutes_report():
                                                 FROM minute_batches b JOIN customers c ON c.id = b.customer_id
                                                 WHERE b.minutes_left > 0 AND b.expires_on > ?
                                                 GROUP BY c.id ORDER BY minutes DESC LIMIT 25""", (t,)).fetchall()]
+        power = electricity_rows(conn)
+        used = {r["shop"]: r["minutes"] for r in conn.execute(
+            "SELECT shop, COALESCE(SUM(minutes), 0) AS minutes FROM sessions WHERE date(created_at) >= ? GROUP BY shop",
+            ((today() - timedelta(days=30)).isoformat(),)).fetchall()}
+    # Electricity cost of a minute of tanning at each salon, and of the minutes still to be used there
+    priced = [p for p in power if p["cost_per_minute"] is not None]
+    avg_cost = sum(p["cost_per_minute"] for p in priced) / len(priced) if priced else None
+    by_name = {p["name"].lower(): p for p in power}
+    elec_total, elec_known = 0.0, bool(priced)
+    for s in by_shop:
+        p = by_name.get((s["shop"] or "").lower())
+        own = p["cost_per_minute"] if p else None
+        cpm = own if own is not None else avg_cost          # no rate for that salon yet: use the others' average
+        s["value"] = round(s["minutes"] * per_min, 2)
+        s["electricity"] = round(s["minutes"] * cpm, 2) if cpm is not None else None
+        if own is None:
+            elec_known = False
+        if cpm is None:
+            pass
+        else:
+            elec_total += s["minutes"] * cpm
+    for p in power:
+        p["minutes_last_30_days"] = used.get(p["name"], 0)
+        p["cost_last_30_days"] = (round(p["minutes_last_30_days"] * p["cost_per_minute"], 2)
+                                  if p["cost_per_minute"] is not None else None)
     return {"minutes": total[0], "customers": total[1], "price_per_minute": per_min,
             "value": round(total[0] * per_min, 2), "by_shop": by_shop, "expiring": expiring,
             "expired_last_year": expired_year, "owed_minutes": owed[0], "owed_customers": owed[1],
-            "active_packages": pkgs, "vouchers": vouchers, "top": top}
+            "active_packages": pkgs, "vouchers": vouchers, "top": top,
+            "electricity": {"salons": power, "total": round(elec_total, 2) if priced else None,
+                            "complete": elec_known, "average_cost_per_minute": round(avg_cost, 4) if avg_cost is not None else None}}
+
+
+def electricity_rows(c):
+    """Each open salon's electricity unit rate and average bed power, and what that makes a minute of tanning cost."""
+    rows = []
+    for r in c.execute("""SELECT id, name, unit_rate_p, unit_rate_updated, bed_kw FROM shops
+                          WHERE active = 1 ORDER BY sort, id""").fetchall():
+        rate, kw = r["unit_rate_p"], r["bed_kw"]
+        cpm = round(kw * rate / 100 / 60, 4) if rate and kw else None   # £ per minute a bed is on
+        rows.append({"id": r["id"], "name": r["name"], "unit_rate_p": rate, "unit_rate_updated": r["unit_rate_updated"],
+                     "bed_kw": kw, "cost_per_minute": cpm})
+    return rows
+
+
+class ElectricityIn(BaseModel):
+    shop_id: int
+    unit_rate_p: Optional[float] = Field(None, ge=0, le=500)   # pence per kWh
+    bed_kw: Optional[float] = Field(None, ge=0, le=60)         # kW
+
+
+@app.put("/api/settings/electricity")
+def set_electricity(data: ElectricityIn, request: Request):
+    """Managers enter the unit rate each salon is paying now and its beds' average power."""
+    with db() as conn:
+        shop = conn.execute("SELECT id, name, unit_rate_p, bed_kw FROM shops WHERE id = ?", (data.shop_id,)).fetchone()
+        if not shop:
+            raise HTTPException(404, "Salon not found")
+        rate = round(data.unit_rate_p, 3) if data.unit_rate_p else None
+        kw = round(data.bed_kw, 2) if data.bed_kw else None
+        changed = rate != shop["unit_rate_p"]
+        conn.execute("UPDATE shops SET unit_rate_p = ?, bed_kw = ?, unit_rate_updated = CASE WHEN ? THEN ? ELSE unit_rate_updated END WHERE id = ?",
+                     (rate, kw, 1 if changed else 0, today().isoformat(), shop["id"]))
+    audit(request, "electricity_rate_changed",
+          f"{shop['name']}: {rate if rate is not None else '-'}p per kWh, beds {kw if kw is not None else '-'} kW"
+          + (f" (was {shop['unit_rate_p']}p)" if changed and shop["unit_rate_p"] else ""))
+    return {"ok": True, "message": f"Saved for {shop['name']}"}
 
 
 # ---------------------------------------------------------------------------
